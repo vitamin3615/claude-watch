@@ -1,0 +1,39 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+host/.pytest_cache/
+host/build/
+host/dist/
+
+# Android / Gradle build outputs & machine-local SDK config
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/build/
+android/*/build/
+*.apk
+*.ap_
+*.aab
+*.keystore
+*.jks
+
+# Runtime secrets, keys, databases, sockets & logs (NEVER commit!)
+*.pem
+*.key
+state.db
+state.db-wal
+state.db-shm
+audit.jsonl
+bridge.sock
+daemon.pid
+.env
+.env.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+*.iml

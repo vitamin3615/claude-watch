@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Claude-inspired tapered 11-ray starburst inside a segmented watch bezel with 12/6/9 ticks & 3 o'clock PTT crown -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Crisp segmented watch bezel arcs (clean negative space around cardinal ticks and crown) -->
+    <path
+        android:pathData="M59.11,27.69 A26.80,26.80 0 0,1 79.76,46.61 M79.76,61.39 A26.80,26.80 0 0,1 59.11,80.31 M48.89,80.31 A26.80,26.80 0 0,1 27.69,59.11 M27.69,48.89 A26.80,26.80 0 0,1 48.89,27.69"
+        android:fillColor="#00000000"
+        android:strokeColor="#6BFAF6F0"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round" />
+
+    <!-- Watch bezel cardinal markers at 12, 6, and 9 o'clock -->
+    <path
+        android:pathData="M54,24.4 L54,28.8 M54,79.2 L54,83.6 M24.4,54 L28.8,54"
+        android:fillColor="#00000000"
+        android:strokeColor="#EBFAF6F0"
+        android:strokeWidth="2.3"
+        android:strokeLineCap="round" />
+
+    <!-- Tactile 3 o'clock watch crown PTT accent (comfortably inside Wear OS circular safe zone) -->
+    <path
+        android:pathData="M82.2,48.8 L82.6,48.8 A2.0,2.0 0 0,1 84.6,50.8 L84.6,57.2 A2.0,2.0 0 0,1 82.6,59.2 L82.2,59.2 A2.0,2.0 0 0,1 80.2,57.2 L80.2,50.8 A2.0,2.0 0 0,1 82.2,48.8 Z"
+        android:fillColor="#F5FAF6F0" />
+
+    <!-- 11 tapered organic warm-cream starburst petals with hollow center hub -->
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M54.92,49.60 L56.05,35.85 A2.05,2.05 0 0,0 51.95,35.85 L53.08,49.60 A0.92,0.92 0 0,0 54.92,49.60 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M57.05,50.72 L63.79,41.72 A1.80,1.80 0 0,0 60.74,39.82 L55.61,49.82 A0.85,0.85 0 0,0 57.05,50.72 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M58.37,52.96 L70.80,48.37 A2.00,2.00 0 0,0 69.11,44.75 L57.61,51.32 A0.90,0.90 0 0,0 58.37,52.96 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M58.21,55.53 L69.46,58.32 A1.85,1.85 0 0,0 70.04,54.67 L58.48,53.85 A0.85,0.85 0 0,0 58.21,55.53 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M56.72,57.58 L66.20,67.32 A2.05,2.05 0 0,0 68.89,64.23 L57.92,56.19 A0.92,0.92 0 0,0 56.72,57.58 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M54.32,58.47 L56.25,69.34 A1.80,1.80 0 0,0 59.72,68.41 L55.96,58.03 A0.85,0.85 0 0,0 54.32,58.47 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M51.78,57.91 L46.60,70.31 A2.00,2.00 0 0,0 50.40,71.55 L53.50,58.46 A0.90,0.90 0 0,0 51.78,57.91 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M50.05,56.11 L40.59,62.52 A1.82,1.82 0 0,0 42.88,65.35 L51.12,57.43 A0.85,0.85 0 0,0 50.05,56.11 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M49.53,53.56 L36.01,53.86 A2.02,2.02 0 0,0 36.43,57.88 L49.72,55.35 A0.90,0.90 0 0,0 49.53,53.56 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M50.47,51.25 L41.01,45.36 A1.80,1.80 0 0,0 39.37,48.57 L49.69,52.76 A0.85,0.85 0 0,0 50.47,51.25 Z" />
+    <path
+        android:fillColor="#FAF6F0"
+        android:pathData="M52.49,49.78 L46.74,38.12 A1.95,1.95 0 0,0 43.39,40.13 L50.98,50.68 A0.88,0.88 0 0,0 52.49,49.78 Z" />
+</vector>

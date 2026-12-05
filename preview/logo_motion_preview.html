@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Claude Watch — Live Animated Logo Preview</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #0b0d10;
+    color: #faf6f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    padding: 24px;
+  }
+  h1 { font-size: 18px; font-weight: 600; color: #e48866; letter-spacing: 0.3px; }
+  .watch-shell {
+    width: 340px;
+    height: 340px;
+    border-radius: 50%;
+    background: #000;
+    border: 8px solid #2b3038;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.7), inset 0 0 0 2px #14171c;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 22px 20px 26px;
+    position: relative;
+  }
+  .time { font-size: 13px; font-weight: 600; color: #b0bec5; }
+  .status { font-size: 14px; font-weight: 700; color: #e08362; margin-top: 2px; }
+  .hint { font-size: 13px; color: #d7ccc8; font-weight: 500; }
+  .sub { font-size: 11px; color: #78909c; }
+  canvas { cursor: pointer; display: block; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  button {
+    background: #1a1e24;
+    color: #faf6f0;
+    border: 1px solid #2e343e;
+    border-radius: 999px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  button.active { background: #d97757; border-color: #e48866; color: #fff; }
+  button:hover:not(.active) { border-color: #d97757; }
+  .slider-row { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #90a4ae; }
+  input[type=range] { accent-color: #d97757; width: 160px; }
+</style>
+</head>
+<body>
+  <h1>Claude Watch — Interactive Logo Motion Preview (60 fps)</h1>
+  <div class="watch-shell">
+    <div style="text-align:center">
+      <div class="time" id="clock">10:08</div>
+      <div class="status" id="statusText">Ready · ● Wi-Fi</div>
+    </div>
+    <canvas id="logo" width="210" height="210" title="Click to cycle conversation states"></canvas>
+    <div style="text-align:center">
+      <div class="hint" id="hintText">Tap to Speak</div>
+      <div class="sub">Code · Spkr · ● Wi-Fi</div>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="btn-idle" class="active" onclick="setState('idle')">1. Idle</button>
+    <button id="btn-listening" onclick="setState('listening')">2. Listening (Mic)</button>
+    <button id="btn-thinking" onclick="setState('thinking')">3. Thinking</button>
+    <button id="btn-speaking" onclick="setState('speaking')">4. Speaking (TTS)</button>
+  </div>
+  <div class="slider-row">
+    <label for="audio">Simulated Voice Volume:</label>
+    <input id="audio" type="range" min="0" max="100" value="75" />
+    <span id="audioVal">Auto</span>
+  </div>
+<script>
+const PETALS = [
+  [0,20.2,2.05,0.92],[32,17.4,1.80,0.85],[65,19.6,2.00,0.90],[99,17.8,1.85,0.85],
+  [131,20.0,2.05,0.92],[165,17.2,1.80,0.85],[198,19.8,2.00,0.90],[231,17.6,1.82,0.85],
+  [264,19.9,2.02,0.90],[297,17.3,1.80,0.85],[329,19.3,1.95,0.88]
+];
+const ORDER = ['idle','listening','thinking','speaking'];
+let state = 'idle';
+let manualAudio = false;
+const canvas = document.getElementById('logo');
+const ctx = canvas.getContext('2d');
+const slider = document.getElementById('audio');
+const audioVal = document.getElementById('audioVal');
+slider.addEventListener('input', () => { manualAudio = true; audioVal.textContent = slider.value + '%'; });
+canvas.addEventListener('click', () => setState(ORDER[(ORDER.indexOf(state) + 1) % ORDER.length]));
+
+function setState(s) {
+  state = s;
+  ORDER.forEach(k => document.getElementById('btn-' + k).classList.toggle('active', k === s));
+  const st = document.getElementById('statusText');
+  const ht = document.getElementById('hintText');
+  if (s === 'idle') { st.textContent = 'Ready · ● Wi-Fi'; st.style.color = '#e08362'; ht.textContent = 'Tap to Speak'; }
+  if (s === 'listening') { st.textContent = 'Listening'; st.style.color = '#ff7062'; ht.textContent = 'Tap to Send'; }
+  if (s === 'thinking') { st.textContent = 'Thinking'; st.style.color = '#e08362'; ht.textContent = 'Thinking...'; }
+  if (s === 'speaking') { st.textContent = 'Speaking'; st.style.color = '#e08362'; ht.textContent = 'Tap to Interrupt'; }
+}
+
+function drawPetal(cx, cy, deg, rIn, rOut, wB, wT, color) {
+  const rad = (deg - 90) * Math.PI / 180;
+  const ux = Math.cos(rad), uy = Math.sin(rad), px = -uy, py = ux;
+  const rCap = Math.max(rIn + 1, rOut - wT);
+  const bx1 = cx + ux*rIn + px*wB, by1 = cy + uy*rIn + py*wB;
+  const bx2 = cx + ux*rIn - px*wB, by2 = cy + uy*rIn - py*wB;
+  const tx1 = cx + ux*rCap + px*wT, ty1 = cy + uy*rCap + py*wT;
+  const tx2 = cx + ux*rCap - px*wT, ty2 = cy + uy*rCap - py*wT;
+  ctx.beginPath();
+  ctx.moveTo(bx1, by1);
+  ctx.lineTo(tx1, ty1);
+  ctx.quadraticCurveTo(cx + ux*(rOut + wT*0.35), cy + uy*(rOut + wT*0.35), tx2, ty2);
+  ctx.lineTo(bx2, by2);
+  ctx.quadraticCurveTo(cx + ux*(rIn - wB*0.35), cy + uy*(rIn - wB*0.35), bx1, by1);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+function frame(nowMs) {
+  const t = nowMs / 1000;
+  const w = canvas.width, h = canvas.height, cx = w/2, cy = h/2;
+  const diskR = w * 0.395, unit = diskR / 36;
+  ctx.clearRect(0, 0, w, h);
+
+  let audio = 0;
+  if (state === 'listening' || state === 'speaking') {
+    const auto = state === 'listening'
+      ? 0.25 + 0.55 * (0.5 + 0.5*Math.sin(t*7.5)) * (0.65 + 0.35*Math.sin(t*17))
+      : 0.20 + 0.68 * Math.abs(Math.sin(t*6.2)) * (0.6 + 0.4*Math.cos(t*14.5));
+    audio = manualAudio ? (Number(slider.value) / 100) * (0.7 + 0.3*Math.sin(t*11)) : auto;
+  }
+
+  const spin = state === 'idle' ? 0 : (t * (state === 'thinking' ? 360/2.8 : 360/7.5)) % 360;
+  const wave = state === 'idle' ? 0 : (t * 2*Math.PI / 1.5);
+  const ripple = state === 'idle' ? 0 : (t / 1.6) % 1;
+  const pulse = state === 'idle' ? 0 : 0.5 * (1 - Math.cos(t * Math.PI / 0.9));
+
+  if (state === 'listening') {
+    for (let i = 0; i < 2; i++) {
+      const p = (ripple + i*0.5) % 1;
+      const r = Math.min(w*0.49, diskR * (1.02 + p*(0.20 + audio*0.05)));
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2);
+      ctx.strokeStyle = `rgba(255,110,84,${Math.min(0.85,(1-p)*(0.45+audio*0.35))})`;
+      ctx.lineWidth = Math.max(1.5, 2.1*unit); ctx.stroke();
+    }
+  } else if (state === 'speaking') {
+    const auraR = Math.min(w*0.495, diskR * (1.12 + pulse*0.06 + audio*0.09));
+    const g = ctx.createRadialGradient(cx, cy, diskR*0.7, cx, cy, auraR);
+    g.addColorStop(0, `rgba(232,139,104,${0.42 + audio*0.28})`);
+    g.addColorStop(0.65, `rgba(217,119,87,${0.14 + audio*0.12})`);
+    g.addColorStop(1, 'rgba(217,119,87,0)');
+    ctx.beginPath(); ctx.arc(cx, cy, auraR, 0, Math.PI*2); ctx.fillStyle = g; ctx.fill();
+  } else if (state === 'thinking') {
+    ctx.beginPath(); ctx.arc(cx, cy, diskR*(1.07 + pulse*0.04), 0, Math.PI*2);
+    ctx.strokeStyle = `rgba(224,131,98,${0.18 + pulse*0.12})`; ctx.lineWidth = 1.6*unit; ctx.stroke();
+  }
+
+  const grad = ctx.createRadialGradient(cx - 4*unit, cy - 12*unit, 2, cx, cy, diskR*1.75);
+  if (state === 'listening') { grad.addColorStop(0,'#ea765a'); grad.addColorStop(0.55,'#d6543e'); grad.addColorStop(1,'#b33827'); }
+  else { grad.addColorStop(0,'#e48866'); grad.addColorStop(0.55,'#d97757'); grad.addColorStop(1,'#bc593a'); }
+  ctx.beginPath(); ctx.arc(cx, cy, diskR, 0, Math.PI*2); ctx.fillStyle = grad; ctx.fill();
+
+  const rB = 26.8 * unit;
+  ctx.strokeStyle = `rgba(250,246,240,${state==='idle'?0.42:0.34})`;
+  ctx.lineWidth = 1.9 * unit; ctx.lineCap = 'round';
+  [[-79,63],[16,63],[101,68],[191,68]].forEach(([s,sw]) => {
+    ctx.beginPath(); ctx.arc(cx, cy, rB, s*Math.PI/180, (s+sw)*Math.PI/180); ctx.stroke();
+  });
+
+  if (state === 'thinking') {
+    ctx.beginPath(); ctx.arc(cx, cy, rB, (spin-90)*Math.PI/180, (spin-18)*Math.PI/180);
+    ctx.strokeStyle = 'rgba(250,246,240,0.92)'; ctx.lineWidth = 2.4*unit; ctx.stroke();
+  } else if (state === 'speaking') {
+    const sw = 42 + audio*78 + pulse*16;
+    ctx.beginPath(); ctx.arc(cx, cy, rB, (spin-90-sw/2)*Math.PI/180, (spin-90+sw/2)*Math.PI/180);
+    ctx.strokeStyle = 'rgba(250,246,240,0.80)'; ctx.lineWidth = 2.2*unit; ctx.stroke();
+  }
+
+  ctx.strokeStyle = 'rgba(250,246,240,0.92)'; ctx.lineWidth = 2.3*unit;
+  [[cx, cy-29.6*unit, cx, cy-25.2*unit],[cx, cy+25.2*unit, cx, cy+29.6*unit],[cx-29.6*unit, cy, cx-25.2*unit, cy]].forEach(([x1,y1,x2,y2]) => {
+    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  });
+
+  const cH = (10.4 + (state==='listening' ? pulse*1.4 : 0))*unit, cW = 4.4*unit;
+  ctx.fillStyle = state==='listening' ? '#ffe0d6' : 'rgba(250,246,240,0.96)';
+  ctx.beginPath(); ctx.roundRect(cx + 26.2*unit, cy - cH/2, cW, cH, 2.0*unit); ctx.fill();
+
+  const rotOff = state==='thinking' ? spin*0.5 : state==='speaking' ? Math.sin(wave)*5.5 : state==='listening' ? Math.sin(wave)*2.5 : 0;
+  PETALS.forEach(([a, ro, wt, wb], idx) => {
+    const po = idx * (2*Math.PI / PETALS.length);
+    const wv = Math.sin(wave - po), hv = Math.sin(wave*1.7 + po*2);
+    let stretch = 1, alpha = 0.98;
+    if (state === 'listening') stretch = 0.94 + 0.14*audio + (0.06 + 0.12*audio)*((wv+1)*0.5);
+    else if (state === 'thinking') { stretch = 0.89 + 0.14*((wv+1)*0.5); alpha = 0.78 + 0.22*((wv+1)*0.5); }
+    else if (state === 'speaking') stretch = 0.90 + 0.16*audio + (0.08 + 0.12*audio)*((hv+1)*0.5);
+    const ri = (4.4 * (state==='speaking' ? 1 - audio*0.10 : 1)) * unit;
+    const roS = Math.min(22.6, ro * stretch) * unit;
+    const wtS = wt * (state==='speaking' ? 1 + audio*0.08 : 1) * unit;
+    drawPetal(cx, cy, a + rotOff, ri, roS, wb*unit, wtS, `rgba(250,246,240,${alpha})`);
+  });
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

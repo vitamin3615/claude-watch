@@ -1,0 +1,30 @@
+{
+  "_comment": "Optional minimal machine-wide secret-protection floor for /etc/claude-code/managed-settings.json (root-owned, chmod 644). Watch-specific hooks and strict worktree rules are passed per-session via --settings in launch_code.sh/launch_chat.sh so ordinary non-watch Claude sessions keep their normal ~/.claude skills, memory, and user hooks.",
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "deny": [
+      "Read(~/.claude-watch/**)",
+      "Read(~/.claude-watch-run/**)",
+      "Grep(~/.claude-watch/**)",
+      "Grep(~/.claude-watch-run/**)",
+      "Glob(~/.claude-watch/**)",
+      "Glob(~/.claude-watch-run/**)",
+      "Edit(~/.claude-watch/**)",
+      "Edit(~/.claude-watch-run/**)",
+      "MultiEdit(~/.claude-watch/**)",
+      "MultiEdit(~/.claude-watch-run/**)",
+      "Write(~/.claude-watch/**)",
+      "Write(~/.claude-watch-run/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false
+  }
+}

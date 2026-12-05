@@ -1,33 +1,31 @@
-"""Hardened Out-of-Sandbox Claude Watch Bridge Daemon.
+"""Hardened Out-of-Sandbox Claude Watch Bridge Daemon (Windows).
 
 Patches all Critical/High/Medium host findings from the 3-model audit:
-- SO_PEERCRED UID + /proc/<pid>/stat parent-PID ancestry binding (eliminates wildcard "*" hook poisoning & shim hijack).
+- Owner-only named pipe + GetNamedPipeClientProcessId user check + creation-time-verified parent-PID ancestry
+  binding to `claude.exe` (eliminates wildcard "*" hook poisoning & shim hijack).
 - Mandatory ECDSA P-256 WebSocket challenge-response auth within 5s (no unauthenticated ws_clients eavesdropping).
 - Concurrent bounded broadcast_to_watch with 2s timeout + slow-client eviction.
 - Persisted host_seq + host_boot_id on exact canonicalized Host-signed envelopes (anti-replay + zero JCS drift).
 - Per-session asyncio.Lock + PostToolUse slot clearing + card_cancel (fixes slot-swap & stale lock-out).
 - Server-side watch_tap_guard_ms (1500ms) enforcement + raw_path/hook_cwd/hardlink TOCTOU verification.
 - Direct Watch-only 6-digit Pair Code + SAS pairing handshake (verifies Watch sig BEFORE consuming nonce).
-- Unix socket limit=1MiB, exclusive fcntl.flock on daemon.pid, SIGTERM clean shutdown, background TTS queue,
-  tracked background tasks, and monotonic _idle_watchdog.
+- Pipe line limit=1MiB, first-pipe-instance single-daemon lock (taken before touching TLS files), Ctrl+C clean
+  shutdown, background TTS queue, tracked background tasks, and monotonic _idle_watchdog.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import collections
-import fcntl
 import json
 import os
-import signal
-import socket
 import ssl
-import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import psutil
 import websockets
 from websockets.asyncio.server import ServerConnection
 
@@ -50,74 +48,42 @@ from claude_watch.crypto import (
 from claude_watch.policy import PolicyDecision, Tier, evaluate_tool_call, verify_toctou_invariant
 from claude_watch.speech import MockSpeechEngine, SpeechEngine
 from claude_watch.store import AuditLogger, StateStore
+from claude_watch.winsys import BridgePipeServer, pipe_client_pid
 
-SO_PEERCRED_STRUCT = struct.Struct("iII")  # pid_t, uid_t, gid_t (Linux)
+CLAUDE_EXE_NAMES = frozenset({"claude.exe"})
 
 
-def _get_peer_cred(writer: asyncio.StreamWriter) -> tuple[int, int] | None:
-    sock = writer.get_extra_info("socket")
-    if sock is None:
-        return None
+def _is_same_user(pid: int) -> bool:
+    """True when process `pid` runs as the same Windows account as this daemon."""
     try:
-        raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, SO_PEERCRED_STRUCT.size)
-        pid, uid, _gid = SO_PEERCRED_STRUCT.unpack(raw)
-        return pid, uid
-    except OSError:
-        return None
-
-
-def _proc_parent_and_comm(pid: int) -> tuple[int, str] | None:
-    try:
-        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        rparen = stat_text.rfind(")")
-        lparen = stat_text.find("(")
-        if lparen == -1 or rparen == -1:
-            return None
-        comm = stat_text[lparen + 1 : rparen]
-        rest = stat_text[rparen + 2 :].split()
-        ppid = int(rest[1])
-        return ppid, comm
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def _proc_cmdline_argv0(pid: int) -> str:
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        if not raw:
-            return ""
-        first = raw.split(b"\x00", 1)[0]
-        return os.path.basename(first.decode("utf-8", errors="replace"))
-    except OSError:
-        return ""
+        return psutil.Process(pid).username() == psutil.Process().username()
+    except psutil.Error:
+        return False
 
 
 def _proc_cwd(pid: int) -> Path | None:
     try:
-        return Path(os.path.realpath(f"/proc/{pid}/cwd"))
-    except OSError:
+        return Path(os.path.realpath(psutil.Process(pid).cwd()))
+    except (psutil.Error, OSError):
         return None
 
 
 def _find_claude_ancestor_pid(pid: int, max_depth: int = 12) -> int | None:
-    """Walk /proc/<pid>/stat ppid chain starting at PARENT (never peer itself) to find owning `claude` CLI."""
-    peer_info = _proc_parent_and_comm(pid)
-    if peer_info is None:
+    """Walk the parent chain starting at PARENT (never the peer itself) to find the owning `claude.exe`.
+
+    psutil's parent() rejects a parent whose creation time is later than the child's, so a recycled
+    Windows PID can never be mistaken for the real ancestor.
+    """
+    try:
+        proc = psutil.Process(pid).parent()
+        for _ in range(max_depth):
+            if proc is None:
+                return None
+            if proc.name().casefold() in CLAUDE_EXE_NAMES:
+                return proc.pid
+            proc = proc.parent()
+    except psutil.Error:
         return None
-    cur = peer_info[0]
-    visited: set[int] = {pid}
-    for _ in range(max_depth):
-        if cur <= 1 or cur in visited:
-            return None
-        visited.add(cur)
-        info = _proc_parent_and_comm(cur)
-        if info is None:
-            return None
-        ppid, comm = info
-        argv0 = _proc_cmdline_argv0(cur)
-        if argv0 == "claude" or comm == "claude":
-            return cur
-        cur = ppid
     return None
 
 
@@ -131,7 +97,7 @@ def _is_valid_worktree_root(wt: Path) -> bool:
     if not resolved.is_dir():
         return False
     home_real = Path(os.path.realpath(Path.home()))
-    if resolved == Path("/") or resolved == home_real:
+    if resolved == Path(resolved.anchor) or resolved == home_real:
         return False
     return True
 
@@ -203,10 +169,9 @@ class BridgeDaemon:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._tts_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=32)
         self._tts_task: asyncio.Task[None] | None = None
-        self._unix_server: asyncio.AbstractServer | None = None
+        self._pipe_server: BridgePipeServer | None = None
         self._ws_server: Any = None
         self._idle_task: asyncio.Task[None] | None = None
-        self._pid_lock_fd: int | None = None
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         t = asyncio.create_task(coro)
@@ -275,7 +240,7 @@ class BridgeDaemon:
             clients = list(self.ws_clients)
             await asyncio.gather(*(self._send_ws_bounded(ws, raw) for ws in clients), return_exceptions=True)
 
-    # --- Background TTS Worker (Never Blocks Unix Reader!) ---
+    # --- Background TTS Worker (Never Blocks Pipe Reader!) ---
 
     async def _tts_worker(self) -> None:
         while True:
@@ -303,7 +268,7 @@ class BridgeDaemon:
             finally:
                 self._tts_queue.task_done()
 
-    # --- Unix Socket Handler (SO_PEERCRED Authenticated Thin Shim + Non-Blocking Hooks) ---
+    # --- Bridge Pipe Handler (Client-PID Authenticated Thin Shim + Non-Blocking Hooks) ---
 
     async def _send_to_shim(self, session: RegisteredSession, msg: dict[str, Any]) -> None:
         line = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
@@ -311,7 +276,7 @@ class BridgeDaemon:
         await asyncio.wait_for(session.writer.drain(), timeout=2.0)
 
     def _match_session_for_hook(self, hook_pid_claude: int | None, hook_sid: str, hook_cwd: str) -> RegisteredSession | None:
-        # 1. Fail-closed SO_PEERCRED Claude ancestor PID match when require_claude_parent=True
+        # 1. Fail-closed pipe-client Claude ancestor PID match when require_claude_parent=True
         if self.config.require_claude_parent:
             if hook_pid_claude is None:
                 return None
@@ -344,12 +309,11 @@ class BridgeDaemon:
                 return matches[0]
         return None
 
-    async def _handle_unix_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        peer = _get_peer_cred(writer)
-        if peer is None or peer[1] != os.getuid():
+    async def _handle_pipe_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer_pid = pipe_client_pid(writer)
+        if peer_pid is None or not _is_same_user(peer_pid):
             writer.close()
             return
-        peer_pid, _peer_uid = peer
         peer_claude_pid = _find_claude_ancestor_pid(peer_pid)
 
         registered_sess: RegisteredSession | None = None
@@ -358,7 +322,7 @@ class BridgeDaemon:
                 try:
                     raw = await reader.readline()
                 except (ValueError, asyncio.LimitOverrunError):
-                    self.audit.log("unix_line_too_large", {"peer_pid": peer_pid})
+                    self.audit.log("pipe_line_too_large", {"peer_pid": peer_pid})
                     break
                 if not raw:
                     break
@@ -440,7 +404,7 @@ class BridgeDaemon:
 
                 elif kind == "hook_permission_request":
                     self._record_hook_permission(msg, peer_claude_pid)
-                    # Send 1-byte ack so hooks.py keeps /proc/<pid> alive until SO_PEERCRED inspection finishes!
+                    # Send 1-byte ack so hooks.py stays alive (PID not recycled) until ancestry inspection finishes!
                     writer.write(b"1")
                     await writer.drain()
                     break
@@ -474,7 +438,7 @@ class BridgeDaemon:
                         except asyncio.QueueFull:
                             self.audit.log("tts_queue_full", {"session_id": registered_sess.session_id})
         except Exception as exc:
-            self.audit.log("unix_handler_error", {"error": str(exc)})
+            self.audit.log("pipe_handler_error", {"error": str(exc)})
         finally:
             if registered_sess is not None:
                 sid = registered_sess.session_id
@@ -1312,16 +1276,13 @@ class BridgeDaemon:
                 self.audit.log("idle_watchdog_error", {"error": str(exc)})
 
     async def start(self) -> None:
-        # 1. Exclusive non-blocking PID flock FIRST — before touching TLS cert/key or bridge.sock!
-        self._pid_lock_fd = os.open(str(self.config.pid_file_path), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(self._pid_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(self._pid_lock_fd)
-            self._pid_lock_fd = None
-            raise RuntimeError("Another claude-watch daemon instance is already running.") from exc
-        os.ftruncate(self._pid_lock_fd, 0)
-        os.write(self._pid_lock_fd, f"{os.getpid()}\n".encode("ascii"))
+        # 1. Claim the bridge pipe FIRST (first-instance flag = exclusive single-daemon lock) — before touching TLS cert/key!
+        self._pipe_server = BridgePipeServer(
+            self.config.bridge_pipe_name,
+            self._handle_pipe_client,
+            limit=1 << 20,  # 1 MiB line limit (fixes 64 KiB readline crash on large Write!)
+        )
+        self.config.pid_file_path.write_text(f"{os.getpid()}\n", encoding="ascii")
 
         self.store.clear_stale_in_flight()
         if self.config.use_tls:
@@ -1333,20 +1294,6 @@ class BridgeDaemon:
             )
         if self.config.preload_speech:
             await asyncio.to_thread(self.speech.preload)
-
-        sock = self.config.unix_socket_path
-        if sock.exists():
-            sock.unlink()
-        old_umask = os.umask(0o077)
-        try:
-            self._unix_server = await asyncio.start_unix_server(
-                self._handle_unix_client,
-                path=str(sock),
-                limit=1 << 20,  # 1 MiB line limit (fixes 64 KiB readline crash on large Write!)
-            )
-            os.chmod(sock, 0o600)
-        finally:
-            os.umask(old_umask)
 
         ssl_ctx: ssl.SSLContext | None = None
         if self.config.use_tls:
@@ -1395,33 +1342,14 @@ class BridgeDaemon:
                 await asyncio.wait_for(self._ws_server.wait_closed(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
-        if self._unix_server is not None:
-            self._unix_server.close()
-            if hasattr(self._unix_server, "abort_clients"):
-                self._unix_server.abort_clients()
+        if self._pipe_server is not None:
+            # Remove pid file BEFORE releasing the pipe name so a new daemon's pid file is never deleted.
             try:
-                await asyncio.wait_for(self._unix_server.wait_closed(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
-            if self.config.unix_socket_path.exists():
-                try:
-                    self.config.unix_socket_path.unlink()
-                except OSError:
-                    pass
-            self._unix_server = None
-        if self._pid_lock_fd is not None:
-            # Unlink pid_file WHILE STILL HOLDING the exclusive flock (eliminates shutdown race!)
-            if self.config.pid_file_path.exists():
-                try:
-                    self.config.pid_file_path.unlink()
-                except OSError:
-                    pass
-            try:
-                fcntl.flock(self._pid_lock_fd, fcntl.LOCK_UN)
-                os.close(self._pid_lock_fd)
+                self.config.pid_file_path.unlink()
             except OSError:
                 pass
-            self._pid_lock_fd = None
+            self._pipe_server.close()
+            self._pipe_server = None
         self.store.close()
 
 
@@ -1465,22 +1393,19 @@ async def run_forever() -> None:
     await daemon.start()
     print(
         f"[claude-watch-daemon] listening on {'wss' if cfg.use_tls else 'ws'}://{cfg.ws_bind_host}:{cfg.ws_bind_port} "
-        f"(unix={cfg.unix_socket_path}, tls_sha256={daemon.tls_fingerprint[:16]}...)",
+        f"(pipe={cfg.bridge_pipe_name}, tls_sha256={daemon.tls_fingerprint[:16]}...)",
         flush=True,
     )
 
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
     try:
-        await stop_event.wait()
+        # Ctrl+C makes asyncio.run cancel this wait; the finally block then shuts down cleanly.
+        await asyncio.Event().wait()
     finally:
         await daemon.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    try:
+        asyncio.run(run_forever())
+    except KeyboardInterrupt:
+        pass

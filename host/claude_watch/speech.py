@@ -276,7 +276,7 @@ class LocalSpeechEngine:
         if self._piper_voice is None:
             if not self.piper_voice_path or not Path(self.piper_voice_path).exists():
                 raise RuntimeError(
-                    "Piper voice model not configured. Run host/scripts/setup_speech.sh to install Piper voice."
+                    "Piper voice model not configured. Run host/scripts/setup_speech.ps1 to install Piper voice."
                 )
             from piper.voice import PiperVoice  # type: ignore
 

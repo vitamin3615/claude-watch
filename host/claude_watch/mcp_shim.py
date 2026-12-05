@@ -1,24 +1,25 @@
-"""Thin stdio MCP channel shim spawned by unmodified `claude` CLI (under `python3 -I`).
+"""Thin stdio MCP channel shim spawned by unmodified `claude.exe` (under `python.exe -I`).
 
 Holds ZERO secrets, ZERO SQLite state, and ZERO network sockets.
-Communicates exclusively with the out-of-sandbox bridge daemon over `bridge.sock`.
+Communicates exclusively with the out-of-sandbox bridge daemon over its owner-only named pipe.
 Hardened: send timeout (2s), buffered permission-request flush on connect, strict JSON null-safety,
-reply truncation before socket write, and realpath(getcwd()) worktree resolution.
+reply truncation before pipe write, realpath(getcwd()) worktree resolution, and UTF-8 stdio on Windows.
+The pipe runs on a background asyncio (IOCP) loop: overlapped I/O lets the reader wait while stdin-driven
+sends proceed (synchronous pipe handles would serialize them and deadlock).
 """
 from __future__ import annotations
 
+import asyncio
 import collections
 import json
 import os
-import socket
 import sys
 import threading
-import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 from claude_watch.config import HostConfig
+from claude_watch.winsys import open_pipe_connection
 
 write_lock = threading.Lock()
 
@@ -31,23 +32,26 @@ def _send_mcp(msg: dict[str, Any]) -> None:
 
 
 class DaemonBridgeClient:
-    def __init__(self, sock_path: Path, session_id: str, mode: str, worktree_root: str) -> None:
-        self.sock_path = sock_path
+    """Keep one registered connection to the daemon pipe on a background event loop, reconnecting on loss."""
+
+    def __init__(self, pipe_name: str, session_id: str, mode: str, worktree_root: str) -> None:
+        self.pipe_name = pipe_name
         self.session_id = session_id
         self.mode = mode
         self.worktree_root = worktree_root
-        self._sock: socket.socket | None = None
-        self._lock = threading.Lock()
+        self._writer: asyncio.StreamWriter | None = None
         self._pending: collections.deque[bytes] = collections.deque(maxlen=32)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(target=self._loop.run_forever, daemon=True).start()
+        asyncio.run_coroutine_threadsafe(self._run(), self._loop)
 
-    def _connect(self) -> socket.socket | None:
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(2.0)
-            s.connect(str(self.sock_path))
+    async def _run(self) -> None:
+        while True:
+            try:
+                reader, writer = await open_pipe_connection(self.pipe_name)
+            except OSError:
+                await asyncio.sleep(0.5)
+                continue
             reg = {
                 "kind": "register_shim",
                 "session_id": self.session_id,
@@ -55,79 +59,52 @@ class DaemonBridgeClient:
                 "worktree_root": self.worktree_root,
                 "remote_url": os.environ.get("CLAUDE_WATCH_REMOTE_URL", ""),
             }
-            s.sendall((json.dumps(reg) + "\n").encode("utf-8"))
-            s.settimeout(None)
-            return s
-        except OSError:
-            return None
+            writer.write((json.dumps(reg) + "\n").encode("utf-8"))
+            while self._pending:
+                writer.write(self._pending.popleft())
+            self._writer = writer
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        cmd = json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(cmd, dict):
+                        self._dispatch_from_daemon(cmd)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self._writer = None
+                writer.close()
+            await asyncio.sleep(0.5)
+
+    async def _write(self, data: bytes, queue_on_disconnect: bool) -> bool:
+        writer = self._writer
+        if writer is None or writer.is_closing():
+            if queue_on_disconnect:
+                self._pending.append(data)
+            return False
+        try:
+            writer.write(data)
+            await asyncio.wait_for(writer.drain(), timeout=2.0)
+            return True
+        except (OSError, asyncio.TimeoutError):
+            if queue_on_disconnect:
+                self._pending.append(data)
+            return False
 
     def send(self, msg: dict[str, Any], queue_on_disconnect: bool = False) -> bool:
         data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
-        with self._lock:
-            if self._sock is None:
-                if queue_on_disconnect:
-                    self._pending.append(data)
-                return False
-            try:
-                self._sock.settimeout(2.0)
-                self._sock.sendall(data)
-                self._sock.settimeout(None)
-                return True
-            except OSError:
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
-                self._sock = None
-                if queue_on_disconnect:
-                    self._pending.append(data)
-                return False
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            s = self._connect()
-            if s is None:
-                time.sleep(0.5)
-                continue
-            with self._lock:
-                self._sock = s
-                while self._pending:
-                    item = self._pending.popleft()
-                    try:
-                        s.settimeout(2.0)
-                        s.sendall(item)
-                        s.settimeout(None)
-                    except OSError:
-                        self._pending.appendleft(item)
-                        break
-            buf = b""
-            try:
-                while not self._stop.is_set():
-                    chunk = s.recv(65536)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        if not line.strip():
-                            continue
-                        try:
-                            cmd = json.loads(line.decode("utf-8"))
-                        except Exception:
-                            continue
-                        if isinstance(cmd, dict):
-                            self._dispatch_from_daemon(cmd)
-            except OSError:
-                pass
-            finally:
-                with self._lock:
-                    if self._sock is s:
-                        self._sock = None
-                try:
-                    s.close()
-                except OSError:
-                    pass
-                time.sleep(0.5)
+        fut = asyncio.run_coroutine_threadsafe(self._write(data, queue_on_disconnect), self._loop)
+        try:
+            return fut.result(timeout=3.0)
+        except Exception:
+            return False
 
     def _dispatch_from_daemon(self, cmd: dict[str, Any]) -> None:
         kind = cmd.get("kind")
@@ -158,12 +135,15 @@ class DaemonBridgeClient:
 
 
 def main() -> None:
+    # Claude speaks UTF-8 JSON-RPC; the Windows default (ANSI code page) would garble or crash on non-ASCII text.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
     cfg = HostConfig()
     session_id = os.environ.get("CLAUDE_WATCH_SESSION_ID", f"cw-{uuid.uuid4().hex[:12]}")
     mode = os.environ.get("CLAUDE_WATCH_MODE", "code")
     # Default to realpath(getcwd()) so the shim always registers the exact active worktree!
     worktree_root = os.path.realpath(os.environ.get("CLAUDE_WATCH_WORKTREE") or os.getcwd())
-    client = DaemonBridgeClient(cfg.unix_socket_path, session_id, mode, worktree_root)
+    client = DaemonBridgeClient(cfg.bridge_pipe_name, session_id, mode, worktree_root)
 
     for raw in sys.stdin:
         line = raw.strip()

@@ -5,13 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-watch-host"
 version = "0.1.0"
-description = "Out-of-sandbox host bridge, deterministic policy engine, MCP channel shim, and private local speech pipeline for Samsung Galaxy Watch + Claude Code."
+description = "Windows host bridge, deterministic policy engine, MCP channel shim, and private local speech pipeline for Samsung Galaxy Watch + Claude Code."
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42.0",
     "websockets>=13.0",
     "av>=12.0",
     "numpy>=1.26",
+    "psutil>=5.9",
+    "pywin32>=306",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +24,7 @@ speech = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    "pywinpty>=2.0",
 ]
 
 [tool.setuptools.packages.find]

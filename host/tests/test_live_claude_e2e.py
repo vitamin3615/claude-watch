@@ -1,26 +1,24 @@
-"""Live E2E integration test driving real `claude 2.1.337` with SO_PEERCRED parent-PID binding & WS auth.
+"""Live E2E integration test driving real `claude.exe` in a Windows ConPTY with the production Code-mode
+session config (Git Bash hooks, deny rules), real pipe client-PID ancestry binding, and WS auth.
 
-Run with: CLAUDE_WATCH_RUN_LIVE=1 .venv/bin/pytest -v host/tests/test_live_claude_e2e.py
+Run with: $env:CLAUDE_WATCH_RUN_LIVE = "1"; .venv\\Scripts\\python -m pytest -v host/tests/test_live_claude_e2e.py
 """
 import asyncio
 import base64
-import fcntl
 import json
 import os
-import pty
 import re
-import select
-import signal
+import shutil
 import ssl
-import struct
 import subprocess
-import sys
-import termios
+import threading
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 import websockets
+from winpty import PtyProcess
 
 from claude_watch.config import HostConfig
 from claude_watch.crypto import (
@@ -34,13 +32,17 @@ from claude_watch.crypto import (
     verify_ecdsa_p256_b64,
 )
 from claude_watch.daemon import BridgeDaemon
+from claude_watch.session_config import write_session_config
 from claude_watch.speech import MockSpeechEngine, pack_opus_frames
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
 
 
 @pytest.mark.skipif(os.environ.get("CLAUDE_WATCH_RUN_LIVE") != "1", reason="Set CLAUDE_WATCH_RUN_LIVE=1 to run live Claude CLI E2E")
-def test_live_claude_code_e2e(tmp_path: Path):
+def test_live_claude_code_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Hooks inherit these through claude.exe, so they reach this test daemon's pipe.
+    monkeypatch.setenv("CLAUDE_WATCH_HOME", str(tmp_path / "cw_home"))
+    monkeypatch.setenv("CLAUDE_WATCH_RUN_DIR", str(tmp_path / "cw_run"))
     asyncio.run(_run_live_claude_code_e2e(tmp_path))
 
 
@@ -54,134 +56,78 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
     subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
-    cw_home = tmp_path / "cw_home"
-    cw_run = tmp_path / "cw_run"
     cfg = HostConfig(
-        home_dir=cw_home,
-        runtime_dir=cw_run,
         ws_bind_host="127.0.0.1",
         ws_bind_port=18776,
         use_tls=True,
         inter_turn_cooldown_seconds=0.1,
         watch_tap_guard_ms=200,
-        require_claude_parent=True,  # Real SO_PEERCRED + /proc parent-PID binding!
+        require_claude_parent=True,  # Real pipe client-PID + claude.exe ancestry binding!
     )
     daemon = BridgeDaemon(cfg, speech=MockSpeechEngine())
     await daemon.start()
     host_pub = daemon.host_keys.public_spki_b64()
 
-    py_bin = sys.executable
-    mcp_json = tmp_path / "mcp.json"
-    mcp_json.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "watch-channel": {
-                        "command": py_bin,
-                        "args": ["-I", "-m", "claude_watch.mcp_shim"],
-                        "env": {
-                            "CLAUDE_WATCH_HOME": str(cw_home),
-                            "CLAUDE_WATCH_RUN_DIR": str(cw_run),
-                            "CLAUDE_WATCH_SESSION_ID": "live-code-1",
-                            "CLAUDE_WATCH_MODE": "code",
-                            "CLAUDE_WATCH_WORKTREE": str(repo),
-                        },
-                    }
-                }
-            }
-        )
-    )
-    settings_json = tmp_path / "settings.json"
-    settings_json.write_text(
-        json.dumps(
-            {
-                "permissions": {"allow": ["mcp__watch-channel__reply"]},
-                "hooks": {
-                    "PermissionRequest": [
-                        {
-                            "matcher": "*",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} {py_bin} -I -m claude_watch.hooks permission_request",
-                                    "timeout": 2,
-                                }
-                            ],
-                        }
-                    ],
-                    "PostToolUse": [
-                        {
-                            "matcher": "*",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} {py_bin} -I -m claude_watch.hooks post_tool_use",
-                                    "timeout": 2,
-                                }
-                            ],
-                        }
-                    ],
-                },
-            }
-        )
-    )
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    write_session_config("code", conf_dir, repo)
 
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     env = os.environ.copy()
-    env["TERM"] = "xterm-256color"
-    proc = subprocess.Popen(
+    env["DISABLE_AUTOUPDATER"] = "1"
+    proc = PtyProcess.spawn(
         [
-            "claude",
+            shutil.which("claude"),
             "--model", "claude-sonnet-5-5",
             "--effort", "low",
             "--permission-mode", "default",
-            "--mcp-config", str(mcp_json),
+            "--mcp-config", str(conf_dir / "mcp.json"),
             "--strict-mcp-config",
             "--dangerously-load-development-channels", "server:watch-channel",
-            "--settings", str(settings_json),
-            "--remote-control", "live-e2e-hardened",
+            "--settings", str(conf_dir / "settings.json"),
+            "--remote-control", "live-e2e-windows",
         ],
         cwd=str(repo),
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
         env=env,
-        preexec_fn=os.setsid,
+        dimensions=(40, 120),
     )
-    os.close(slave_fd)
+
+    chunks: list[str] = []
+
+    def pump() -> None:
+        while True:
+            try:
+                chunks.append(proc.read(65536))
+            except EOFError:
+                return
+
+    threading.Thread(target=pump, daemon=True).start()
 
     try:
-        buf = ""
         trust_done = False
         dev_done = False
-        deadline = time.time() + 45
-        while time.time() < deadline and "live-code-1" not in daemon.sessions:
-            r, _, _ = select.select([master_fd], [], [], 0.25)
-            if r:
-                try:
-                    chunk = os.read(master_fd, 65536)
-                except OSError:
-                    break
-                if chunk:
-                    buf += ANSI_RE.sub("", chunk.decode("utf-8", errors="replace"))
+        deadline = time.time() + 60
+        while time.time() < deadline and not daemon.sessions and proc.isalive():
+            buf = ANSI_RE.sub("", "".join(chunks))
             compact = re.sub(r"\s+", "", buf[-3000:].lower())
             if not trust_done and ("trustthisfolder" in compact or "quicksafetycheck" in compact) and "entertoconfirm" in compact:
+                # Trust dialog defaults to "No, exit": move down to "Yes, I trust this folder" first.
                 await asyncio.sleep(0.5)
-                os.write(master_fd, b"\x1b[B")
+                proc.write("\x1b[B")
                 await asyncio.sleep(0.3)
-                os.write(master_fd, b"\r")
+                proc.write("\r")
                 trust_done = True
                 await asyncio.sleep(1.5)
             elif not dev_done and ("developmentchannel" in compact or "iamusingthisforlocaldevelopment" in compact) and "entertoconfirm" in compact:
                 await asyncio.sleep(0.5)
-                os.write(master_fd, b"\r")
+                proc.write("\r")
                 dev_done = True
                 await asyncio.sleep(1.5)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.2)
 
-        assert "live-code-1" in daemon.sessions, f"watch-channel shim failed to register (rc={proc.poll()}): {buf[-1200:]}"
-        assert daemon.sessions["live-code-1"].claude_pid is not None
+        screen = ANSI_RE.sub("", "".join(chunks))[-1500:]
+        assert daemon.sessions, f"watch-channel shim failed to register (alive={proc.isalive()}): {screen}"
+        sid, sess = next(iter(daemon.sessions.items()))
+        assert sess.claude_pid is not None and psutil.Process(sess.claude_pid).name().casefold() == "claude.exe"
         await asyncio.sleep(2.0)
 
         watch = EcdsaKeyPair.generate()
@@ -208,20 +154,20 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
             p_env = json.loads(await asyncio.wait_for(ws.recv(), 5.0))
             assert p_env["body"]["type"] == "pair_ok"
 
-            audio = pack_opus_frames([b"MOCKTXT:Use the Read tool then the Edit tool (never Bash) on app.py to replace 'hello' with 'galaxy_hardened', then call reply with DONE_HARDENED."])
+            audio = pack_opus_frames([b"MOCKTXT:Use the Read tool then the Edit tool (never Bash or PowerShell) on app.py to replace 'hello' with 'galaxy_windows', then call reply with DONE_WINDOWS."])
             ts_now = int(time.time())
             ptt_sig = watch.sign_b64(build_ptt_signing_bytes(
-                session_id="live-code-1", turn_id="live-t1", monotonic_seq=1, mode="code",
+                session_id=sid, turn_id="live-t1", monotonic_seq=1, mode="code",
                 opus_audio_sha256=sha256_hex(audio), timestamp=ts_now,
             ))
             await ws.send(json.dumps({
-                "type": "ptt_turn", "session_id": "live-code-1", "turn_id": "live-t1", "monotonic_seq": 1,
+                "type": "ptt_turn", "session_id": sid, "turn_id": "live-t1", "monotonic_seq": 1,
                 "mode": "code", "ts": ts_now, "opus_b64": base64.b64encode(audio).decode(), "watch_sig": ptt_sig,
             }))
 
             got_reply = False
             approved_edit = False
-            loop_end = time.time() + 50
+            loop_end = time.time() + 90
             while time.time() < loop_end and not (got_reply and approved_edit):
                 try:
                     raw = await asyncio.wait_for(ws.recv(), 2.0)
@@ -247,17 +193,17 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
                 elif body["type"] == "reply_audio":
                     got_reply = True
 
-            audit_dump = cfg.audit_log_path.read_text() if cfg.audit_log_path.exists() else ""
-            assert approved_edit, f"Did not receive Tier 1 Edit approval card. audit:\n{audit_dump}"
-            assert got_reply, "Did not receive spoken reply_audio from live Claude"
-            assert "galaxy_hardened" in (repo / "app.py").read_text()
+            audit_dump = cfg.audit_log_path.read_text(encoding="utf-8") if cfg.audit_log_path.exists() else ""
+            screen = ANSI_RE.sub("", "".join(chunks))[-1500:]
+            assert approved_edit, f"Did not receive Tier 1 Edit approval card. audit:\n{audit_dump}\nscreen:\n{screen}"
+            assert got_reply, f"Did not receive spoken reply_audio from live Claude. screen:\n{screen}"
+            assert "galaxy_windows" in (repo / "app.py").read_text()
     finally:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            pass
-        try:
-            os.close(master_fd)
-        except Exception:
+            root = psutil.Process(proc.pid)
+            for child in root.children(recursive=True):
+                child.kill()
+            root.kill()
+        except psutil.Error:
             pass
         await daemon.stop()

@@ -1,4 +1,5 @@
 """Adversarial regression tests for strict allowlist Tier 1 policy, TOCTOU, hard links, stdlib shadowing & hooks."""
+import _winapi
 import os
 from pathlib import Path
 
@@ -155,11 +156,12 @@ def test_symlink_hardlink_and_hook_cwd_relative_path_bypasses_blocked(worktree: 
         worktree_root=worktree,
     ).tier == Tier.TIER_2
 
-    # 2. Intermediate symlink dir rejected on Tier 1 (regression for Neon #3 TOCTOU)
+    # 2. Intermediate junction (reparse point) dir rejected on Tier 1 (regression for Neon #3 TOCTOU).
+    # Junctions need no symlink privilege on Windows, so they are the realistic link attack.
     real_sub = worktree / "src" / "real"
     real_sub.mkdir()
     (real_sub / "ok.py").write_text("x = 1\n")
-    os.symlink(real_sub, worktree / "src" / "link")
+    _winapi.CreateJunction(str(real_sub), str(worktree / "src" / "link"))
     assert evaluate_tool_call(
         tool_name="Edit",
         tool_input={"file_path": str(worktree / "src/link/ok.py"), "old_string": "1", "new_string": "2"},
@@ -204,18 +206,48 @@ def test_pre_tool_use_hook_hardening(tmp_path: Path):
     assert handle_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "pytest /home/user/claude-watch-worktrees/repo-1"}}) == 0
     assert handle_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "pytest /home/user/.claude-watch-worktrees/repo-1"}}) == 0
 
-    # Relative symlink pointing to ~/.claude-watch secret caught via payload["cwd"] even when process CWD is /!
+    # Relative junction pointing to ~/.claude-watch secret dir caught via payload["cwd"] regardless of process CWD!
     wt = tmp_path / "wt"
     wt.mkdir()
     fake_secret_dir = tmp_path / ".claude-watch"
     fake_secret_dir.mkdir()
-    secret_file = fake_secret_dir / "state.db"
-    secret_file.write_text("x")
-    os.symlink(secret_file, wt / "link.txt")
-    assert handle_pre_tool_use({"tool_name": "Read", "cwd": str(wt), "tool_input": {"file_path": "link.txt"}}) == 2
+    (fake_secret_dir / "state.db").write_text("x")
+    _winapi.CreateJunction(str(fake_secret_dir), str(wt / "link"))
+    assert handle_pre_tool_use({"tool_name": "Read", "cwd": str(wt), "tool_input": {"file_path": "link/state.db"}}) == 2
 
     # File/Glob secret checks vs normal Grep regex for "secret" (Opus M7)
     assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "/home/u/.claude-watch/state.db"}}) == 2
     assert handle_pre_tool_use({"tool_name": "Glob", "tool_input": {"pattern": "/home/u/.SSH/*"}}) == 2
     assert handle_pre_tool_use({"tool_name": "Grep", "tool_input": {"pattern": "secret", "path": str(wt)}}) == 0
     assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "/repo/src/app.py"}}) == 0
+
+
+def test_windows_name_hazards_blocked_at_tier1(worktree: Path):
+    # NTFS alternate data streams, DOS device names, and names Windows silently rewrites never reach Tier 1.
+    for rel in ("src/app.py:hidden", "src/new.py:hidden", "src/nul.py", "src/con.txt", "src/com1.md", "src/aux/x.py", "src/x.py "):
+        d = evaluate_tool_call(
+            tool_name="Write",
+            tool_input={"file_path": str(worktree / rel), "content": "x"},
+            worktree_root=worktree,
+        )
+        assert d.tier == Tier.TIER_2, rel
+    # A normal new source file stays approvable on the watch.
+    assert evaluate_tool_call(
+        tool_name="Write",
+        tool_input={"file_path": str(worktree / "src" / "console.py"), "content": "x"},
+        worktree_root=worktree,
+    ).tier == Tier.TIER_1
+
+
+def test_pre_tool_use_windows_shell_and_path_forms():
+    for cmd in (
+        r"type C:\Users\u\.ssh\id_ed25519",
+        r"Get-Content $env:USERPROFILE\.claude-watch\state.db",
+        r"copy %USERPROFILE%\.aws\credentials x",
+        r"(Get-Content ~\.claude-watch-run)",
+        r'notepad "C:\Program Files\ClaudeCode\managed-settings.json"',
+    ):
+        assert handle_pre_tool_use({"tool_name": "PowerShell", "tool_input": {"command": cmd}}) == 2, cmd
+    assert handle_pre_tool_use({"tool_name": "PowerShell", "tool_input": {"command": r"pytest C:\Users\u\claude-watch-worktrees\repo-1"}}) == 0
+    assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": r"C:\Users\u\.claude-watch\state.db"}}) == 2
+    assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "C:/Program Files/ClaudeCode/managed-settings.json"}}) == 2

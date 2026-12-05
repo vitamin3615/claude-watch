@@ -1,5 +1,5 @@
 {
-  "_comment": "Optional minimal machine-wide secret-protection floor for /etc/claude-code/managed-settings.json (root-owned, chmod 644). Watch-specific hooks and strict worktree rules are passed per-session via --settings in launch_code.sh/launch_chat.sh so ordinary non-watch Claude sessions keep their normal ~/.claude skills, memory, and user hooks.",
+  "_comment": "Optional minimal machine-wide secret-protection floor for C:/Program Files/ClaudeCode/managed-settings.json (writable by Administrators only). Watch-specific hooks and strict worktree rules are passed per-session via --settings from launch_code.ps1/launch_chat.ps1 so ordinary non-watch Claude sessions keep their normal ~/.claude skills, memory, and user hooks.",
   "permissions": {
     "disableBypassPermissionsMode": "disable",
     "deny": [

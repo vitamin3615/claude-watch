@@ -3,7 +3,8 @@
 Hardened against all multi-agent audit findings:
 - Resolves relative paths against verified `hook_cwd` inside `worktree_root`.
 - Re-resolves original `raw_path` from scratch in `verify_toctou_invariant` (fixes symlink-swap TOCTOU).
-- Rejects symlinks on any path component and hard links (`st_nlink > 1`) for Tier 1.
+- Rejects reparse points (symlinks, junctions, mount points) on any path component and hard links
+  (`st_nlink > 1`) for Tier 1, plus NTFS alternate data streams, DOS device names and trailing dots/spaces.
 - Strict positive Tier 1 allowlist: NO dot-prefixed path segments anywhere (casefolded), NO venv/node_modules/vendor,
   explicit safe source/doc extensions, excludes Python stdlib module basenames (prevents CWD shadowing RCE)
   and all build/CI/script/agent/test-runner files.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -148,6 +150,13 @@ TIER_1_EXCLUDED_BASENAME_GLOBS = (
     "*.cmd",
 )
 
+# Windows reserved DOS device names (any extension): writing "nul.py" or "con.txt" hits a device, not a file
+WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)}
+)
+
 ROOT_CONFIG_EXTENSIONS = frozenset({".json", ".yaml", ".yml", ".toml", ".xml"})
 MAX_WRITE_EXISTING_SCAN_BYTES = 2 * 1024 * 1024
 
@@ -226,6 +235,11 @@ def _is_tier1_allowed_path(rel_posix: str) -> tuple[bool, str]:
         # Reject ANY dot-prefixed file or directory anywhere in the path (.git, .github, .vscode, .envrc, .venv, ...)
         if cf.startswith("."):
             return False, "dot_segment_excluded"
+        # NTFS alternate data streams ("app.py:hidden") and names Windows silently rewrites ("app.py." -> "app.py")
+        if ":" in cf or cf.endswith((".", " ")):
+            return False, "windows_unsafe_name"
+        if cf.split(".", 1)[0].rstrip(" ") in WINDOWS_DEVICE_NAMES:
+            return False, "windows_device_name"
         if cf in TIER_1_FORBIDDEN_DIR_SEGMENTS:
             return False, "forbidden_dir_segment"
 
@@ -244,11 +258,19 @@ def _is_tier1_allowed_path(rel_posix: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _is_reparse_point(path: Path) -> bool:
+    """True for any NTFS reparse point: symlink, junction, mount point, or cloud placeholder (fail-closed on error)."""
+    try:
+        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True
+
+
 def _has_symlink_component(path: Path, stop_at: Path) -> bool:
-    """Return True if `path` or any component down to `stop_at` is a symlink."""
+    """Return True if `path` or any component down to `stop_at` is a reparse point (symlink/junction)."""
     cur = path
     while True:
-        if os.path.islink(cur):
+        if _is_reparse_point(cur):
             return True
         if cur == stop_at or cur.parent == cur:
             break

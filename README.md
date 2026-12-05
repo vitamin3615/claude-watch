@@ -1,114 +1,121 @@
-# Claude Watch — Standalone Samsung Galaxy Watch (Wear OS 5/6) + Remote-Controlled Claude Code
+# Claude Watch — Standalone Samsung Galaxy Watch (Wear OS 5/6) + Remote-Controlled Claude Code on Windows
 
-Private, single-operator, **standalone Galaxy Watch app (zero custom phone companion APK, no earbuds required)** for conversing with your unmodified local `claude` CLI using your own Claude Pro/Max subscription — with **zero API keys** and **zero Anthropic credentials ever leaving your workstation**.
+Private, single-operator, **standalone Galaxy Watch app (zero custom phone companion APK, no earbuds required)** for conversing with your unmodified local `claude.exe` on a **Windows 11 PC** using your own Claude Pro/Max subscription — with **zero API keys** and **zero Anthropic credentials ever leaving your workstation**. The host runs natively on Windows (no WSL).
 
 ## Highlights
 - **Standalone Watch-Only:** Connects directly over **Home Wi-Fi** (`wss://<HOME_LAN_IP>:8765`) or via **Bluetooth through your phone + Tailscale** (`wss://<TAILSCALE_IP>:8765`) when you're out and about.
 - **Speaker-First & Animated Logo:** Built-in Galaxy Watch mic + speaker (plus 1-tap Mute/Text-Only) with a custom Claude-inspired animated logo that reacts live to your voice while listening, sweeps its watch bezel while Claude thinks, and blooms with Claude's speaker audio.
 - **Two Modes:**
-  - **Code Mode:** Live interactive `claude --remote-control` in an isolated git worktree (`~/claude-watch-worktrees`), with strict off-LLM-context 3-tier tool approval (`Tier 1` scoped source edits approvable once on wrist; `Tier 2` `Bash`, `git push`, build/CI/secret files hard-blocked on wrist with 1-tap phone handoff to the official Claude app).
-  - **Chat (Restricted) Mode:** Isolated `claude --model claude-sonnet-5-5 --effort low --restricted --tools ""` in an empty directory with zero file/shell tools for ultrafast everyday voice Q&A.
-- **Hardware-Adaptive Local Speech:** Automatically uses CUDA `large-v3-turbo` (`float16`) on NVIDIA GPUs, or fast 8-thread CPU `int8` (`base.en` ~200–320 ms, optional `--whisper-model small.en`) on AMD/Intel mini PCs (e.g., GEEKOM A8 Max) + CPU-native Piper ONNX TTS (~130 ms).
-- **Hardened Security (2-Round Multi-Agent Audited):** Hardware-backed AndroidKeyStore ECDSA P-256 keys, TLS 1.3 SPKI pinning, 3-strike pairing burn + 80-bit fingerprints + live mutual 6-digit SAS confirmation on both PC & Watch, `SO_PEERCRED` parent-PID hook binding, and strict TOCTOU inode/symlink/hardlink verification.
+  - **Code Mode:** Live interactive `claude --remote-control` in an isolated git worktree (`%USERPROFILE%\claude-watch-worktrees`), with strict off-LLM-context 3-tier tool approval (`Tier 1` scoped source edits approvable once on wrist; `Tier 2` `Bash`/`PowerShell`, `git push`, build/CI/secret files hard-blocked on wrist with 1-tap phone handoff to the official Claude app).
+  - **Chat (Restricted) Mode:** Isolated `claude --model claude-sonnet-5-5 --effort low --restricted --tools=` in an empty directory with zero file/shell tools for ultrafast everyday voice Q&A.
+- **Hardware-Adaptive Local Speech:** Automatically uses CUDA `large-v3-turbo` (`float16`) on NVIDIA GPUs, or fast CPU `int8` (`base.en` ~200–320 ms, optional `--whisper-model small.en`) on AMD/Intel mini PCs (e.g., GEEKOM A8 Max) + CPU-native Piper ONNX TTS (~130 ms).
+- **Hardened Security:** Hardware-backed AndroidKeyStore ECDSA P-256 keys, TLS 1.3 SPKI pinning, 3-strike pairing burn + 80-bit fingerprints + live mutual 6-digit SAS confirmation on both PC & Watch. Hooks and the MCP shim reach the daemon only through an **owner-only named pipe** (protected single-SID DACL, remote clients rejected, first-instance lock); the daemon binds every caller to its `claude.exe` via `GetNamedPipeClientProcessId` + creation-time-verified parent-PID ancestry. State/key folders get an owner-only ACL, and Tier 1 rejects junctions/symlinks, hard links, NTFS alternate data streams and DOS device names.
 
 ---
 
-## 1. Quick Setup on a Fresh Home PC (Linux or WSL2, e.g. GEEKOM A8 Max)
+## 1. Setup on Windows 11 (e.g. GEEKOM A8 Max)
 
-```bash
+Requires Python 3.12 (`uv` shown; `python -m venv` works too), **Git for Windows** (Claude Code runs hooks in Git Bash), and `claude.exe` logged into your Claude Pro/Max account.
+
+```powershell
 git clone git@github.com:vitamin3615/claude-watch.git
 cd claude-watch
 
-# 1. Create isolated Python venv & install host bridge + local speech engines
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e "./host[speech,dev]"
+# 1. Isolated venv with the host bridge + local speech engines
+uv venv --python 3.12 .venv
+uv pip install --python .venv\Scripts\python.exe -e ".\host[speech,dev]"
 
-# 2. Download local Piper neural TTS voice (~60 MB)
-./host/scripts/setup_speech.sh
+# 2. Local Piper neural TTS voice (~60 MB) into %USERPROFILE%\.claude-watch\voices
+.\host\scripts\setup_speech.ps1
 
-# 3. Verify host unit & security regression tests
-.venv/bin/pytest -v host/tests
+# 3. Host unit, security and Windows plumbing tests
+.venv\Scripts\python -m pytest -q host\tests
 ```
-
-*(Ensure `claude` CLI is installed and logged into your Claude Pro/Max account on the machine.)*
 
 ---
 
-## 2. Run on Your Home Network (+ Tailscale for Away-From-Home Use)
+## 2. Network: Firewall + Tailscale
 
-1. **(Optional, recommended for using Watch while out shopping):** Install **Tailscale** on your Home PC (`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`) and the official **Tailscale** app on your Samsung phone (signed into the same account).
-2. **If running inside WSL2 on Windows and using Home Wi-Fi:** Forward port `8765` in Windows PowerShell (Admin), or set `networkingMode=mirrored` in `%UserProfile%\.wslconfig`. *(Tailscale inside WSL2 needs no Windows port-forwarding.)*
-3. **Start the host bridge daemon (Terminal 1):**
-   ```bash
-   export CLAUDE_WATCH_PIPER_VOICE="$HOME/.claude-watch/voices/en_US-lessac-medium.onnx"
-   .venv/bin/python3 -m claude_watch.daemon \
-     --bind-host 0.0.0.0 --port 8765 \
-     --tls-san <YOUR_HOME_LAN_IP> --tls-san <YOUR_TAILSCALE_IP> \
+1. **Allow the watch to reach port 8765** (PowerShell as Administrator, once):
+   ```powershell
+   New-NetFirewallRule -DisplayName 'Claude Watch bridge (TCP 8765)' -Direction Inbound -Protocol TCP `
+     -LocalPort 8765 -RemoteAddress LocalSubnet,100.64.0.0/10 -Action Allow
+   ```
+   If Windows also pops a firewall prompt for `python.exe`, allow it; cancelling creates a block rule that overrides the allow rule.
+2. **(Optional, for using the Watch while out):** install Tailscale for Windows (`winget install Tailscale.Tailscale`), sign in, and install the **Tailscale** app on your Samsung phone with the same account. `tailscale ip -4` prints your Tailscale IP.
+
+---
+
+## 3. Run
+
+1. **Start the host bridge daemon (Terminal 1):**
+   ```powershell
+   $env:CLAUDE_WATCH_PIPER_VOICE = "$HOME\.claude-watch\voices\en_US-lessac-medium.onnx"
+   .venv\Scripts\python -m claude_watch.daemon `
+     --bind-host 0.0.0.0 --port 8765 `
+     --tls-san <YOUR_HOME_LAN_IP> --tls-san <YOUR_TAILSCALE_IP> `
      --preload-speech
    ```
-   *(Optional: add `--whisper-model small.en` on fast AMD/Intel CPUs for higher technical-jargon accuracy, or keep the default auto `base.en` for fastest CPU latency.)*
-4. **Launch Chat mode and/or Code mode (Terminal 2):**
-   ```bash
+   *(Optional: `--whisper-model small.en` for higher technical-jargon accuracy on fast CPUs.)* Stop with Ctrl+C.
+2. **Launch Chat mode and/or Code mode (Terminal 2):**
+   ```powershell
    # Everyday voice Q&A (zero tools, fast --effort low):
-   ./host/scripts/launch_chat.sh
+   .\host\scripts\launch_chat.ps1
 
    # Remote-controlled coding in an isolated git worktree:
-   ./host/scripts/launch_code.sh /path/to/your/git/repo
+   .\host\scripts\launch_code.ps1 C:\path\to\your\git\repo
    ```
-5. **Pair your Galaxy Watch (Terminal 3, one-time only):**
-   ```bash
-   .venv/bin/python3 host/scripts/pair_watch.py \
-     --lan-ip <YOUR_HOME_LAN_IP> \
-     --tailscale-ip <YOUR_TAILSCALE_IP>
+   If script execution is disabled, run them with `powershell -ExecutionPolicy Bypass -File <script>`.
+3. **Pair your Galaxy Watch (Terminal 3, one-time only):**
+   ```powershell
+   .venv\Scripts\python host\scripts\pair_watch.py --lan-ip <YOUR_HOME_LAN_IP> --tailscale-ip <YOUR_TAILSCALE_IP>
    ```
    On your Watch → open **Claude Watch** → enter `<YOUR_HOME_LAN_IP>:8765` + the **6-digit Pair Code** (+ optional Tailscale IP) → verify the **6-digit SAS** and **80-bit TLS/Host fingerprints** match both screens → type **`y`** in Terminal 3 and tap **Confirm** on your Watch.
 
 ---
 
-## 3. Simulate Locally Without a Watch
+## 4. Simulate Locally Without a Watch
 
-1. Terminal 1:
-   ```bash
-   CLAUDE_WATCH_HOME=~/.claude-watch-sim CLAUDE_WATCH_RUN_DIR=~/.claude-watch-sim-run \
-     .venv/bin/python3 -m claude_watch.daemon --bind-host 127.0.0.1 --port 8765 --mock-speech
-   ```
-2. Terminal 2:
-   ```bash
-   CLAUDE_WATCH_HOME=~/.claude-watch-sim CLAUDE_WATCH_RUN_DIR=~/.claude-watch-sim-run \
-     ./host/scripts/launch_chat.sh
-   ```
-3. Terminal 3:
-   ```bash
-   .venv/bin/python3 host/scripts/watch_simulator.py --auto-pair
-   ```
+```powershell
+# Terminal 1
+$env:CLAUDE_WATCH_HOME = "$HOME\.claude-watch-sim"; $env:CLAUDE_WATCH_RUN_DIR = "$HOME\.claude-watch-sim-run"
+.venv\Scripts\python -m claude_watch.daemon --bind-host 127.0.0.1 --port 8765 --mock-speech
+# Terminal 2 (same two env vars)
+.\host\scripts\launch_chat.ps1
+# Terminal 3
+.venv\Scripts\python host\scripts\watch_simulator.py --auto-pair
+```
+
+Live end-to-end test against real `claude.exe` (uses one short Sonnet turn): `$env:CLAUDE_WATCH_RUN_LIVE = "1"; .venv\Scripts\python -m pytest -v host\tests\test_live_claude_e2e.py`.
 
 ---
 
-## 4. Rebuilding & Sideloading the Standalone Watch APK
+## 5. Rebuilding & Sideloading the Standalone Watch APK
 
-Requires JDK 21, Gradle 8.11+, and Android SDK 35 (`ANDROID_HOME`):
-```bash
-./android/build_apks.sh
-# Outputs: android/wear/build/outputs/apk/debug/wear-debug.apk
+Requires JDK 21, Gradle 8.11.1 and Android SDK 35. `build_apks.ps1` defaults to a portable layout (`~\.local\jdks\jdk-21`, `~\.local\gradle-8.11.1`, `~\Android\Sdk`) or uses `JAVA_HOME`/`ANDROID_HOME`:
+```powershell
+.\android\build_apks.ps1
+# Output: android\wear\build\outputs\apk\debug\wear-debug.apk
 ```
 
-Sideload directly when Watch & PC share Wi-Fi (enable Developer Options → Wireless Debugging on Watch, then disable immediately after installing):
-```bash
-adb pair <WATCH_IP>:<PAIR_PORT>
-adb connect <WATCH_IP>:<DEBUG_PORT>
-adb -s <WATCH_IP>:<DEBUG_PORT> install -r android/wear/build/outputs/apk/debug/wear-debug.apk
+Sideload when Watch & PC share Wi-Fi (Watch: Developer Options → Wireless Debugging; turn it off after installing):
+```powershell
+$adb = "$HOME\Android\Sdk\platform-tools\adb.exe"
+& $adb pair <WATCH_IP>:<PAIR_PORT>
+& $adb connect <WATCH_IP>:<DEBUG_PORT>
+& $adb -s <WATCH_IP>:<DEBUG_PORT> install -r android\wear\build\outputs\apk\debug\wear-debug.apk
 ```
 
 Interactive 60 fps browser preview of the animated Watch logo: open `preview/logo_motion_preview.html`.
 
 ---
 
-## 5. Optional Security Floor & Emergency Kill Switch
+## 6. Optional Security Floor & Emergency Kill Switch
 
-- **Optional machine-wide secret floor:** Watch hooks are already scoped per-session via `--settings` inside `launch_code.sh`/`launch_chat.sh` (leaving normal non-watch Claude sessions untouched). You may optionally install `host/scripts/managed-settings.example.json` to `/etc/claude-code/managed-settings.json` (`root:root 644`) for an extra machine-wide deny floor on `~/.claude-watch/**` and `~/.ssh/**`.
+- **Optional machine-wide secret floor:** Watch hooks are scoped per session via `--settings` from `launch_code.ps1`/`launch_chat.ps1`, so normal Claude sessions are untouched. For an extra machine-wide deny floor on `~/.claude-watch/**` and `~/.ssh/**`, copy `host\scripts\managed-settings.example.json` (as Administrator) to `C:\Program Files\ClaudeCode\managed-settings.json`.
+- **Sandbox:** Code mode requests Claude Code's command sandbox. Where it is unavailable, Claude Code warns and runs commands unsandboxed; every `Bash`/`PowerShell` call stays Tier 2 (never approvable on the wrist).
 - **Emergency revoke (lost watch):**
-  ```bash
-  .venv/bin/python3 host/scripts/revoke_watch.py
+  ```powershell
+  .venv\Scripts\python host\scripts\revoke_watch.py
   ```
   If your phone was also lost, revoke sessions at `https://claude.ai/settings` and remove the device from Tailscale.

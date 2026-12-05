@@ -1,8 +1,8 @@
 """Centralized security, timing, and path configuration for Claude Watch Host."""
 from __future__ import annotations
 
+import hashlib
 import os
-import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from pathlib import Path
 class HostConfig:
     # Secret & state directory (host keys, SQLite WAL, audit log) — denied in managed-settings & hooks
     home_dir: Path = field(default_factory=lambda: Path(os.environ.get("CLAUDE_WATCH_HOME", Path.home() / ".claude-watch")))
-    # Separate runtime socket directory so bridge.sock is isolated from private keys & state.db
+    # Separate runtime directory (daemon.pid; also keys the bridge pipe name) isolated from private keys & state.db
     runtime_dir: Path = field(default_factory=lambda: Path(os.environ.get("CLAUDE_WATCH_RUN_DIR", Path.home() / ".claude-watch-run")))
 
     ws_bind_host: str = "127.0.0.1"
@@ -74,17 +74,21 @@ class HostConfig:
         return self.home_dir / "tls_key.pem"
 
     @property
-    def unix_socket_path(self) -> Path:
-        return self.runtime_dir / "bridge.sock"
+    def bridge_pipe_name(self) -> str:
+        # Derived from runtime_dir so simulator/test daemons (separate CLAUDE_WATCH_RUN_DIR) never share a pipe.
+        digest = hashlib.sha256(os.path.normcase(os.path.abspath(self.runtime_dir)).encode("utf-8")).hexdigest()[:16]
+        return rf"\\.\pipe\claude-watch-{digest}"
 
     @property
     def pid_file_path(self) -> Path:
         return self.runtime_dir / "daemon.pid"
 
     def ensure_dirs(self) -> None:
+        # Imported lazily so hooks (which only need bridge_pipe_name) skip loading pywin32.
+        from claude_watch.winsys import is_owner_only, restrict_to_owner
+
         for d in (self.home_dir, self.runtime_dir):
             d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o700)
-            mode = stat.S_IMODE(os.stat(d).st_mode)
-            if mode & 0o077:
-                raise PermissionError(f"Refusing insecure directory permissions {oct(mode)} on {d}")
+            restrict_to_owner(d)
+            if not is_owner_only(d):
+                raise PermissionError(f"Refusing directory whose ACL grants access beyond the current user: {d}")

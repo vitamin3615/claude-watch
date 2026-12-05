@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -84,11 +85,18 @@ class HostConfig:
         return self.runtime_dir / "daemon.pid"
 
     def ensure_dirs(self) -> None:
+        """Create home/runtime dirs and lock them, and everything already inside, to the current user."""
         # Imported lazily so hooks (which only need bridge_pipe_name) skip loading pywin32.
         from claude_watch.winsys import is_owner_only, restrict_to_owner
 
         for d in (self.home_dir, self.runtime_dir):
             d.mkdir(parents=True, exist_ok=True)
-            restrict_to_owner(d)
-            if not is_owner_only(d):
-                raise PermissionError(f"Refusing directory whose ACL grants access beyond the current user: {d}")
+            # Explicit/protected ACLs on existing children (e.g. a key file moved in) survive a parent ACL change,
+            # so every entry is locked individually; a junction would redirect keys into a foreign ACL.
+            for root, dirs, files in os.walk(d):
+                for p in (Path(root), *(Path(root) / n for n in dirs + files)):
+                    if os.lstat(p).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise PermissionError(f"Refusing reparse point (junction/symlink) in secret directory: {p}")
+                    restrict_to_owner(p)
+                    if not is_owner_only(p):
+                        raise PermissionError(f"Refusing path whose ACL grants access beyond the current user: {p}")

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_watch.config import HostConfig
 from claude_watch.hooks import handle_pre_tool_use
 from claude_watch.policy import Tier, evaluate_tool_call, verify_toctou_invariant
 
@@ -251,3 +252,61 @@ def test_pre_tool_use_windows_shell_and_path_forms():
     assert handle_pre_tool_use({"tool_name": "PowerShell", "tool_input": {"command": r"pytest C:\Users\u\claude-watch-worktrees\repo-1"}}) == 0
     assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": r"C:\Users\u\.claude-watch\state.db"}}) == 2
     assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "C:/Program Files/ClaudeCode/managed-settings.json"}}) == 2
+
+
+def test_windows_path_forms_never_reach_tier1(worktree: Path):
+    def tier(raw: str, hook_cwd: Path | None = None, tool: str = "Edit") -> Tier:
+        tool_input = {"file_path": raw, "old_string": "line1", "new_string": "x"} if tool == "Edit" else {"file_path": raw, "content": "x"}
+        return evaluate_tool_call(tool_name=tool, tool_input=tool_input, worktree_root=worktree, hook_cwd=hook_cwd).tier
+
+    # Drive-relative / root-relative paths resolve against Claude's per-drive cwd, not hook_cwd.
+    assert tier("C:app.py", worktree / "src") == Tier.TIER_2
+    assert tier("\\src\\app.py") == Tier.TIER_2
+    # Forms Windows silently rewrites to an existing file, and device-namespace prefixes.
+    for raw in ("src/app.py.", "src/app.py ", "src/app.py::$DATA", "src.\\app.py", "\\\\.\\" + str(worktree / "src/app.py")):
+        assert tier(str(worktree / raw) if not raw.startswith("\\\\") else raw) == Tier.TIER_2, raw
+    # A junction used as hook_cwd must not launder a relative Tier 1 edit.
+    _winapi.CreateJunction(str(worktree / "src"), str(worktree / "jsrc"))
+    assert tier("app.py", worktree / "jsrc") == Tier.TIER_2
+    assert tier("app.py", worktree / "src") == Tier.TIER_1
+
+
+def test_pre_tool_use_windows_bypass_forms(tmp_path: Path):
+    blocked_cmds = (
+        "git.exe push --force",
+        "GIT.EXE push -f origin main",
+        r"C:\Git\cmd\git push -f",
+        r'"C:\Program Files\Git\cmd\git.exe" push --force',
+        r"git -C C:\repo\ push --force",
+        "git push --force-with-lease=main",
+        r"type C:\wt\.env.",
+        r"type C:\wt\.claude-watch:$INDEX_ALLOCATION\state.db",
+        r"type C:\Users\u\CLAUDE~1\state.db",
+        r'Get-Content "C:\wt\ENV~1"',
+        "more<.env",
+        "Get-Content a.txt,.env",
+        "& {Get-Content .env}",
+        "Get-Content .e`nv",
+        r"type %ProgramFiles%\ClaudeCode\managed-settings.json",
+        r"echo x > \\.\pipe\claude-watch-0123456789abcdef",
+    )
+    for cmd in blocked_cmds:
+        assert handle_pre_tool_use({"tool_name": "PowerShell", "tool_input": {"command": cmd}}) == 2, cmd
+    for cmd in ("git push origin main", "git.exe status", "type C:\\wt\\src\\environment.py"):
+        assert handle_pre_tool_use({"tool_name": "PowerShell", "tool_input": {"command": cmd}}) == 0, cmd
+
+    for path in (r"C:\wt\.env.", r"C:\wt\.env:hidden", r"C:\wt\keys\private.pem::$DATA", "$env:USERPROFILE/.ssh/id_rsa", "/c/Users/u/.aws/credentials"):
+        assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": path}}) == 2, path
+    # Custom state dirs (e.g. the simulator's) are secret even without a dot-name.
+    sim_home = tmp_path / "sim-home"
+    cfg = HostConfig(home_dir=sim_home, runtime_dir=tmp_path / "sim-run")
+    assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": str(sim_home / "state.db")}}, cfg) == 2
+
+
+def test_tier0_queries_with_streams_and_short_names_blocked(worktree: Path):
+    for tool, tool_input in (
+        ("Read", {"file_path": str(worktree / ".env:hidden")}),
+        ("Glob", {"pattern": "**/ENV~1"}),
+        ("Grep", {"pattern": "x", "glob": "GIT~1/*"}),
+    ):
+        assert evaluate_tool_call(tool_name=tool, tool_input=tool_input, worktree_root=worktree).tier == Tier.TIER_2, tool_input

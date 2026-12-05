@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import os
 import ssl
 import time
 from pathlib import Path
@@ -72,14 +73,14 @@ async def _run_e2e(tmp_path: Path):
 
     try:
         # 1. Spoofed register_shim with worktree_root=drive root (e.g. C:\\) or phishing remote_url MUST be rejected!
-        _, bad_w = await open_pipe_connection(cfg.bridge_pipe_name)
+        _, bad_w = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
         bad_w.write((json.dumps({"kind": "register_shim", "session_id": "evil", "mode": "code", "worktree_root": worktree.anchor}) + "\n").encode())
         await bad_w.drain()
         await asyncio.sleep(0.05)
         assert "evil" not in daemon.sessions
         bad_w.close()
 
-        _, phish_w = await open_pipe_connection(cfg.bridge_pipe_name)
+        _, phish_w = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
         phish_w.write(
             (json.dumps({"kind": "register_shim", "session_id": "phish", "mode": "code", "worktree_root": str(worktree), "remote_url": "https://evil.com/x"}) + "\n").encode()
         )
@@ -89,7 +90,7 @@ async def _run_e2e(tmp_path: Path):
         phish_w.close()
 
         # 2. Register legitimate shim; duplicate live mode registration MUST be rejected!
-        shim_r, shim_w = await open_pipe_connection(cfg.bridge_pipe_name)
+        shim_r, shim_w = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
         shim_w.write(
             (json.dumps({"kind": "register_shim", "session_id": "sess-code-1", "mode": "code", "worktree_root": str(worktree), "remote_url": "https://claude.ai/code/session_test"}) + "\n").encode()
         )
@@ -97,7 +98,7 @@ async def _run_e2e(tmp_path: Path):
         await asyncio.sleep(0.05)
         assert "sess-code-1" in daemon.sessions
 
-        _, hijack_w = await open_pipe_connection(cfg.bridge_pipe_name)
+        _, hijack_w = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
         hijack_w.write(
             (json.dumps({"kind": "register_shim", "session_id": "sess-hijack", "mode": "code", "worktree_root": str(worktree)}) + "\n").encode()
         )
@@ -232,7 +233,7 @@ async def _run_e2e(tmp_path: Path):
             }) + "\n").encode())
             await shim_w.drain()
             await asyncio.sleep(0.035)
-            hr, hw = await open_pipe_connection(cfg.bridge_pipe_name)
+            hr, hw = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
             hw.write((json.dumps({
                 "kind": "hook_permission_request", "session_id": "sess-code-1",
                 "tool_name": "Edit", "cwd": str(worktree),
@@ -246,7 +247,7 @@ async def _run_e2e(tmp_path: Path):
             assert card["type"] == "approval_card" and card["tier"] == "tier_1" and card["allow_permitted"] is True
 
             # Parallel Read completes -> MUST NOT pop pending Edit slot!
-            hr_r, hw_r = await open_pipe_connection(cfg.bridge_pipe_name)
+            hr_r, hw_r = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
             hw_r.write((json.dumps({
                 "kind": "hook_post_tool_use", "session_id": "sess-code-1",
                 "tool_name": "Read", "file_path": str(worktree / "src/main.py"), "cwd": str(worktree),
@@ -286,7 +287,7 @@ async def _run_e2e(tmp_path: Path):
             }) + "\n").encode())
             await shim_w.drain()
             await asyncio.sleep(0.03)
-            hr2, hw2 = await open_pipe_connection(cfg.bridge_pipe_name)
+            hr2, hw2 = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
             hw2.write((json.dumps({
                 "kind": "hook_permission_request", "session_id": "sess-code-1",
                 "tool_name": "Bash", "cwd": str(worktree), "tool_input": {"command": "rm -rf x"},
@@ -298,7 +299,7 @@ async def _run_e2e(tmp_path: Path):
             t2_card = verifier.verify(await asyncio.wait_for(ws.recv(), 2.0))
             assert t2_card["type"] == "approval_card" and t2_card["tier"] == "tier_2" and t2_card["allow_permitted"] is False
 
-            hr3, hw3 = await open_pipe_connection(cfg.bridge_pipe_name)
+            hr3, hw3 = await open_pipe_connection(cfg.bridge_pipe_name, os.getpid())
             hw3.write((json.dumps({"kind": "hook_stop", "session_id": "sess-code-1", "cwd": str(worktree)}) + "\n").encode())
             await hw3.drain()
             await hr3.read(1)

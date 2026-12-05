@@ -3,12 +3,14 @@
 Run by launch_code.ps1 / launch_chat.ps1 with the venv interpreter:
     python.exe -I -m claude_watch.session_config <code|chat> <out_dir> <worktree_dir>
 Writes <out_dir>/mcp.json and <out_dir>/settings.json (and CLAUDE.md into the chat directory).
-Hook commands run in Claude Code's default Windows hook shell (Git Bash); the interpreter path uses
-forward slashes and stays unquoted when it has no spaces, so it also parses in PowerShell and cmd.
+Hook commands run in Claude Code's default Windows hook shell (Git Bash, PowerShell as fallback); every
+path in them is a bare word (forward slashes, 8.3 form for spaces) so all hook shells parse it the same.
 """
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -43,17 +45,48 @@ CHAT_CLAUDE_MD = """# Watch Speaker Voice Chat Mode (Restricted)
 """
 
 
-def hook_command(python: str, sub: str) -> str:
+def shell_neutral_path(path: str) -> str:
+    """Return `path` in a form Git Bash, PowerShell and cmd all parse as one bare word.
+
+    Forward slashes, and the 8.3 short form when the path has spaces. Raises ValueError when the path
+    would still need quoting: the three hook shells quote differently, and a hook command that fails to
+    parse exits non-zero, which Claude Code treats as a non-blocking error (the guard would fail open).
+    """
+    if " " in path:
+        buf = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf)):
+            path = buf.value
+    path = path.replace("\\", "/")
+    if shlex.quote(path) != path:
+        raise ValueError(f"Hook path needs shell quoting (move the repo or venv to a path without spaces): {path}")
+    return path
+
+
+def hook_command(python: str, sub: str, runtime_dir: Path) -> str:
     """Build one hook command line.
 
     python: interpreter path (venv python.exe).
     sub: claude_watch.hooks entrypoint, e.g. "pre_tool_use".
+    runtime_dir: daemon runtime dir, passed explicitly so repo settings `env` cannot redirect the hook.
     """
-    return f"{shlex.quote(python.replace(chr(92), '/'))} -I -m claude_watch.hooks {sub}"
+    return f"{shell_neutral_path(python)} -I -m claude_watch.hooks {sub} {shell_neutral_path(str(runtime_dir))}"
 
 
-def _hook(python: str, sub: str) -> list[dict[str, Any]]:
-    return [{"matcher": "*", "hooks": [{"type": "command", "command": hook_command(python, sub), "timeout": 2}]}]
+def _hook(python: str, sub: str, runtime_dir: Path) -> list[dict[str, Any]]:
+    return [{"matcher": "*", "hooks": [{"type": "command", "command": hook_command(python, sub, runtime_dir), "timeout": 2}]}]
+
+
+def _custom_dir_deny_rules(cfg: HostConfig) -> list[str]:
+    """Deny rules for state dirs moved away from the defaults the static list covers (e.g. simulator dirs)."""
+    rules = []
+    for d in (cfg.home_dir, cfg.runtime_dir):
+        try:
+            rel = Path(os.path.abspath(d)).relative_to(Path.home()).as_posix()
+        except ValueError:
+            continue
+        if rel not in (".claude-watch", ".claude-watch-run"):
+            rules += [f"{tool}(~/{rel}/**)" for tool in ("Read", "Grep", "Glob", "Edit", "MultiEdit", "Write")]
+    return rules
 
 
 def write_session_config(mode: str, out_dir: Path, worktree: Path) -> None:
@@ -84,7 +117,7 @@ def write_session_config(mode: str, out_dir: Path, worktree: Path) -> None:
             "permissions": {
                 "defaultMode": "default",
                 "allow": ["mcp__watch-channel__reply"],
-                "deny": CODE_DENY_RULES,
+                "deny": CODE_DENY_RULES + _custom_dir_deny_rules(cfg),
             },
             "sandbox": {
                 "enabled": True,
@@ -92,17 +125,17 @@ def write_session_config(mode: str, out_dir: Path, worktree: Path) -> None:
                 "allowUnsandboxedCommands": False,
             },
             "hooks": {
-                "PreToolUse": _hook(python, "pre_tool_use"),
-                "PermissionRequest": _hook(python, "permission_request"),
-                "PostToolUse": _hook(python, "post_tool_use"),
-                "Stop": _hook(python, "stop"),
-                "Notification": _hook(python, "notification"),
+                "PreToolUse": _hook(python, "pre_tool_use", cfg.runtime_dir),
+                "PermissionRequest": _hook(python, "permission_request", cfg.runtime_dir),
+                "PostToolUse": _hook(python, "post_tool_use", cfg.runtime_dir),
+                "Stop": _hook(python, "stop", cfg.runtime_dir),
+                "Notification": _hook(python, "notification", cfg.runtime_dir),
             },
         }
     else:
         settings_cfg = {
             "permissions": {"defaultMode": "default", "allow": ["mcp__watch-channel__reply"]},
-            "hooks": {"Stop": _hook(python, "stop")},
+            "hooks": {"Stop": _hook(python, "stop", cfg.runtime_dir)},
         }
         (worktree / "CLAUDE.md").write_text(CHAT_CLAUDE_MD, encoding="utf-8")
 

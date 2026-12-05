@@ -16,9 +16,11 @@ import os
 import sys
 import threading
 import uuid
+from pathlib import Path
 from typing import Any
 
 from claude_watch.config import HostConfig
+from claude_watch.pipeclient import read_daemon_pid
 from claude_watch.winsys import open_pipe_connection
 
 write_lock = threading.Lock()
@@ -34,8 +36,9 @@ def _send_mcp(msg: dict[str, Any]) -> None:
 class DaemonBridgeClient:
     """Keep one registered connection to the daemon pipe on a background event loop, reconnecting on loss."""
 
-    def __init__(self, pipe_name: str, session_id: str, mode: str, worktree_root: str) -> None:
+    def __init__(self, pipe_name: str, pid_file: Path, session_id: str, mode: str, worktree_root: str) -> None:
         self.pipe_name = pipe_name
+        self.pid_file = pid_file
         self.session_id = session_id
         self.mode = mode
         self.worktree_root = worktree_root
@@ -47,8 +50,12 @@ class DaemonBridgeClient:
 
     async def _run(self) -> None:
         while True:
+            daemon_pid = read_daemon_pid(self.pid_file)
             try:
-                reader, writer = await open_pipe_connection(self.pipe_name)
+                if daemon_pid is None:
+                    raise FileNotFoundError(self.pid_file)
+                # Refuses (PermissionError) any server that is not the daemon recorded in daemon.pid.
+                reader, writer = await open_pipe_connection(self.pipe_name, daemon_pid)
             except OSError:
                 await asyncio.sleep(0.5)
                 continue
@@ -75,7 +82,11 @@ class DaemonBridgeClient:
                     except Exception:
                         continue
                     if isinstance(cmd, dict):
-                        self._dispatch_from_daemon(cmd)
+                        try:
+                            self._dispatch_from_daemon(cmd)
+                        except Exception:
+                            # A malformed daemon message must never kill the reconnect loop.
+                            continue
             except (OSError, ValueError):
                 pass
             finally:
@@ -94,6 +105,10 @@ class DaemonBridgeClient:
             await asyncio.wait_for(writer.drain(), timeout=2.0)
             return True
         except (OSError, asyncio.TimeoutError):
+            # Drop the wedged connection (and its buffered copy of data) so _run reconnects promptly.
+            writer.transport.abort()
+            if self._writer is writer:
+                self._writer = None
             if queue_on_disconnect:
                 self._pending.append(data)
             return False
@@ -121,7 +136,7 @@ class DaemonBridgeClient:
             )
         elif kind == "permission_verdict":
             behavior = cmd.get("behavior")
-            if behavior in ("allow", "deny"):
+            if behavior in ("allow", "deny") and cmd.get("request_id"):
                 _send_mcp(
                     {
                         "jsonrpc": "2.0",
@@ -137,13 +152,13 @@ class DaemonBridgeClient:
 def main() -> None:
     # Claude speaks UTF-8 JSON-RPC; the Windows default (ANSI code page) would garble or crash on non-ASCII text.
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     cfg = HostConfig()
     session_id = os.environ.get("CLAUDE_WATCH_SESSION_ID", f"cw-{uuid.uuid4().hex[:12]}")
     mode = os.environ.get("CLAUDE_WATCH_MODE", "code")
     # Default to realpath(getcwd()) so the shim always registers the exact active worktree!
     worktree_root = os.path.realpath(os.environ.get("CLAUDE_WATCH_WORKTREE") or os.getcwd())
-    client = DaemonBridgeClient(cfg.bridge_pipe_name, session_id, mode, worktree_root)
+    client = DaemonBridgeClient(cfg.bridge_pipe_name, cfg.pid_file_path, session_id, mode, worktree_root)
 
     for raw in sys.stdin:
         line = raw.strip()

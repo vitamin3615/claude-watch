@@ -8,9 +8,15 @@ if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = "$HOME\Android\Sdk" }
 $Gradle = "$HOME\.local\gradle-8.11.1\bin\gradle.bat"
 if (-not (Test-Path $Gradle)) { $Gradle = 'gradle' }
 
-Set-Location $PSScriptRoot
-if (-not (Test-Path local.properties) -and (Test-Path $env:ANDROID_HOME)) {
-    "sdk.dir=$($env:ANDROID_HOME -replace '\\', '/')" | Set-Content -Encoding ascii local.properties
+# Push/Pop so the caller's shell stays where it was (the README's adb command uses repo-relative paths).
+Push-Location $PSScriptRoot
+try {
+    if (-not (Test-Path local.properties) -and (Test-Path $env:ANDROID_HOME)) {
+        "sdk.dir=$($env:ANDROID_HOME -replace '\\', '/')" | Set-Content -Encoding ascii local.properties
+    }
+    & $Gradle --no-daemon :shared:test :wear:assembleDebug
+    $code = $LASTEXITCODE
+} finally {
+    Pop-Location
 }
-& $Gradle --no-daemon :shared:test :wear:assembleDebug
-exit $LASTEXITCODE
+exit $code

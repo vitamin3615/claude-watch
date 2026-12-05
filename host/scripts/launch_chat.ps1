@@ -10,7 +10,8 @@ if (-not (Test-Path $Python)) { throw "[launch_chat] Install the venv first ($Py
 
 $ChatDir = if ($env:CLAUDE_WATCH_CHAT_DIR) { $env:CLAUDE_WATCH_CHAT_DIR } else { Join-Path $HOME 'claude-watch-chat-empty' }
 New-Item -ItemType Directory -Force $ChatDir | Out-Null
-$ChatDir = (Resolve-Path $ChatDir).Path
+# No trailing "\": PowerShell 5.1 would pass "C:\a b\" to native programs, which read \" as a literal quote.
+$ChatDir = (Resolve-Path -LiteralPath $ChatDir).Path.TrimEnd('\')
 
 # %TEMP% is already private to this user; the folder is removed when claude exits.
 $ConfigDir = Join-Path $env:TEMP ("claude-watch-chat-{0}-{1}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID)

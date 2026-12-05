@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Hardened Emergency Kill Switch: revoke Watch_PK, verify the daemon's command line before terminating it,
-and terminate active mcp_shim and /remote-control Claude sessions."""
+"""Hardened Emergency Kill Switch: revoke Watch_PK, then terminate (with their child trees) every
+claude-watch daemon, MCP shim, and remote-control / watch-channel Claude session of this user."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,23 +15,22 @@ from claude_watch.config import HostConfig
 from claude_watch.store import AuditLogger, StateStore
 
 
-def _cmdline(proc: psutil.Process) -> str:
-    try:
-        return " ".join(proc.cmdline())
-    except psutil.Error:
-        return ""
+def _is_watch_process(proc: psutil.Process, me: str) -> bool:
+    """True for this user's daemon/shim interpreters and claude.exe sessions with remote control or the watch channel.
 
-
-def _is_watch_session_process(proc: psutil.Process) -> bool:
-    """True for the watch MCP shim and for claude.exe sessions started with remote control or the watch channel."""
-    cmd = _cmdline(proc)
-    if "claude_watch.mcp_shim" in cmd or "server:watch-channel" in cmd:
-        return True
+    Matches whole argv tokens only, so unrelated processes that merely mention these words are spared.
+    """
     try:
-        is_claude = proc.name().casefold() == "claude.exe"
+        if proc.pid == os.getpid() or proc.username() != me:
+            return False
+        argv = proc.cmdline()
+        name = proc.name().casefold()
     except psutil.Error:
         return False
-    return is_claude and ("--remote-control" in cmd or " remote-control" in cmd)
+    if "claude_watch.daemon" in argv or "claude_watch.mcp_shim" in argv:
+        return True
+    is_remote = "--remote-control" in argv or argv[1:2] == ["remote-control"]
+    return name == "claude.exe" and (is_remote or "server:watch-channel" in argv)
 
 
 def main() -> None:
@@ -43,31 +43,36 @@ def main() -> None:
     store.close()
     print(f"[revoke-watch] Watch key revoked: {revoked}")
 
-    # 1. Stop host bridge daemon ONLY after verifying its command line (prevents PID-reuse kill!)
-    if cfg.pid_file_path.exists():
+    # TerminateProcess is a hard kill on Windows: take whole trees (venv launcher -> interpreter,
+    # claude.exe -> shim/shells) so nothing keeps the bridge pipe or a remote session alive.
+    me = psutil.Process().username()
+    roots = [p for p in psutil.process_iter() if _is_watch_process(p, me)]
+    victims: dict[int, psutil.Process] = {}
+    for root in roots:
+        victims[root.pid] = root
         try:
-            pid = int(cfg.pid_file_path.read_text(encoding="ascii").strip())
-            proc = psutil.Process(pid)
-            if "claude_watch.daemon" in _cmdline(proc):
-                proc.terminate()
-                print(f"[revoke-watch] Terminated verified bridge daemon PID {pid}")
-            else:
-                print(f"[revoke-watch] Skipping stale PID {pid} (not claude_watch.daemon)")
-        except (ValueError, psutil.Error) as exc:
-            print(f"[revoke-watch] Bridge daemon already stopped ({exc})")
+            for child in root.children(recursive=True):
+                victims[child.pid] = child
+        except psutil.Error:
+            pass
+    victims.pop(os.getpid(), None)
+    for proc in victims.values():
+        try:
+            proc.terminate()
+        except psutil.Error:
+            pass
+    _gone, alive = psutil.wait_procs(list(victims.values()), timeout=3.0)
+    print(f"[revoke-watch] Terminated {len(victims) - len(alive)} watch processes ({len(roots)} daemon/shim/session roots)")
+    if alive:
+        print(f"[revoke-watch] Still running: {[p.pid for p in alive]}")
 
-    # 2. Terminate active Claude Code remote-control / watch-channel / mcp_shim processes
-    killed = 0
-    for proc in psutil.process_iter():
-        if _is_watch_session_process(proc):
-            try:
-                proc.terminate()
-                killed += 1
-            except psutil.Error:
-                pass
-    print(f"[revoke-watch] Terminated active remote-control / watch-channel processes: {killed}")
+    # The daemon cannot clean up after a hard kill.
+    try:
+        cfg.pid_file_path.unlink()
+    except OSError:
+        pass
 
-    audit.log("watch_revoked_emergency", {"key_existed": revoked, "killed_processes": killed})
+    audit.log("watch_revoked_emergency", {"key_existed": revoked, "killed_processes": len(victims) - len(alive)})
 
     print("\n=== LOST-WATCH / LOST-PHONE RUNBOOK ===")
     print("  1. Your Watch key is now revoked and active bridge/remote sessions were terminated.")

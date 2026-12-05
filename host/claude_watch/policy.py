@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import stat
 import sys
 from dataclasses import dataclass
@@ -203,14 +204,19 @@ def _matches_any_glob(name: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatch(cf, pat.casefold()) for pat in globs)
 
 
+def _ntfs_name(seg: str) -> str:
+    """Name NTFS actually opens for a path segment: drops ":stream" suffixes and trailing dots/spaces."""
+    return seg.split(":", 1)[0].rstrip(". ").casefold()
+
+
 def _is_secret_path(rel_posix: str) -> bool:
     parts = PurePosixPath(rel_posix).parts
-    for idx, part in enumerate(parts):
-        cf = part.casefold()
+    for part in parts:
+        cf = _ntfs_name(part)
         if cf in SECRET_DIR_SEGMENTS:
             # Allow read-only non-config inside .git? No — block ALL .git/** from Tier 0/1!
             return True
-        if _matches_any_glob(part, SECRET_BASENAME_GLOBS):
+        if _matches_any_glob(cf, SECRET_BASENAME_GLOBS):
             return True
     return False
 
@@ -220,7 +226,8 @@ def _is_secret_query_token(text: str) -> bool:
     for tok in (".env", ".ssh", ".aws", ".gnupg", ".claude", ".git/config", "id_rsa", "id_ed25519", ".pem", ".key", "secret", "credential", ".netrc", ".npmrc", ".pypirc"):
         if tok in low:
             return True
-    return False
+    # 8.3 short names ("ENV~1" for ".env", "GIT~1" for ".git") reach dot-files without spelling them.
+    return re.search(r"~\d", low) is not None
 
 
 def _is_tier1_allowed_path(rel_posix: str) -> tuple[bool, str]:
@@ -287,21 +294,40 @@ def resolve_confined_path(
     reject_symlinks: bool = False,
     reject_hardlinks: bool = False,
 ) -> tuple[Path, str, tuple[int, int] | None]:
-    """Resolve raw_path strictly inside worktree_root using verified hook_cwd for relative paths."""
+    """Resolve raw_path strictly inside worktree_root using verified hook_cwd for relative paths.
+
+    reject_symlinks marks Tier 1 resolution: the raw path and hook_cwd must already be in the exact form
+    Windows will open, with no reparse points, so the path shown on the watch is the path written.
+    """
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Empty or NUL-containing path")
+
+    candidate = Path(raw_path)
+    # "C:foo" resolves against the target process's per-drive cwd and "\foo" against its current drive,
+    # neither of which is hook_cwd, so the daemon and Claude would disagree on the file.
+    if bool(candidate.drive) != bool(candidate.root):
+        raise ValueError("Drive-relative or root-relative path rejected")
+    if reject_symlinks:
+        if raw_path.replace("\\", "/").startswith(("//?/", "//./")):
+            raise ValueError("Device/namespace path prefix rejected for Tier 1")
+        anchored = 1 if candidate.anchor else 0
+        for seg in candidate.parts[anchored:]:
+            if seg != ".." and (":" in seg or seg.endswith((".", " "))):
+                raise ValueError("Path segment Windows would rewrite (stream, trailing dot/space) rejected for Tier 1")
 
     root_real = Path(os.path.realpath(worktree_root))
     base_dir = root_real
     if hook_cwd is not None:
         cwd_real = Path(os.path.realpath(hook_cwd))
+        # realpath erases junctions/short names in hook_cwd; Tier 1 requires it to be literal already.
+        if reject_symlinks and cwd_real != Path(os.path.abspath(hook_cwd)):
+            raise ValueError("hook_cwd passes through a reparse point or short name")
         try:
             cwd_real.relative_to(root_real)
         except ValueError as exc:
             raise ValueError(f"hook_cwd escapes worktree root: {cwd_real}") from exc
         base_dir = cwd_real
 
-    candidate = Path(raw_path)
     if not candidate.is_absolute():
         candidate = base_dir / candidate
 
@@ -318,6 +344,8 @@ def resolve_confined_path(
         st = os.lstat(resolved)
         if reject_hardlinks and st.st_nlink > 1:
             raise ValueError(f"Hard-linked file rejected for Tier 1 (nlink={st.st_nlink})")
+        if reject_hardlinks and (st.st_ino == 0 or st.st_dev == 0):
+            raise ValueError("File identity unavailable (non-NTFS volume) for TOCTOU check")
         return resolved, _normalize_rel_posix(rel), (st.st_dev, st.st_ino)
 
     if not allow_missing_leaf:
@@ -350,6 +378,8 @@ def resolve_confined_path(
         resolved = resolved / seg
         rel = rel / seg
     st = os.stat(ancestor_real)
+    if reject_hardlinks and (st.st_ino == 0 or st.st_dev == 0):
+        raise ValueError("File identity unavailable (non-NTFS volume) for TOCTOU check")
     return resolved, _normalize_rel_posix(rel), (st.st_dev, st.st_ino)
 
 

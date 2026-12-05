@@ -61,6 +61,13 @@ def _is_same_user(pid: int) -> bool:
         return False
 
 
+def _inspect_peer(pid: int) -> tuple[bool, int | None]:
+    """Return (runs as this user, owning claude.exe PID or None) for a pipe client process."""
+    if not _is_same_user(pid):
+        return False, None
+    return True, _find_claude_ancestor_pid(pid)
+
+
 def _proc_cwd(pid: int) -> Path | None:
     try:
         return Path(os.path.realpath(psutil.Process(pid).cwd()))
@@ -310,19 +317,34 @@ class BridgeDaemon:
         return None
 
     async def _handle_pipe_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            # Tracked so stop() cancels and awaits every handler before the store closes.
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         peer_pid = pipe_client_pid(writer)
-        if peer_pid is None or not _is_same_user(peer_pid):
+        if peer_pid is None:
             writer.close()
             return
-        peer_claude_pid = _find_claude_ancestor_pid(peer_pid)
+        # psutil parent walks enumerate all processes; keep them off the event loop.
+        same_user, peer_claude_pid = await asyncio.to_thread(_inspect_peer, peer_pid)
+        if not same_user:
+            writer.close()
+            return
 
         registered_sess: RegisteredSession | None = None
         try:
             while True:
                 try:
-                    raw = await reader.readline()
+                    if registered_sess is None:
+                        # Hooks and the shim write at once; idle unregistered clients must not pin pipe instances.
+                        raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                    else:
+                        raw = await reader.readline()
                 except (ValueError, asyncio.LimitOverrunError):
                     self.audit.log("pipe_line_too_large", {"peer_pid": peer_pid})
+                    break
+                except asyncio.TimeoutError:
                     break
                 if not raw:
                     break
@@ -368,7 +390,7 @@ class BridgeDaemon:
                         break
                     wt_real = Path(os.path.realpath(wt))
                     if self.config.require_claude_parent and peer_claude_pid is not None:
-                        claude_cwd = _proc_cwd(peer_claude_pid)
+                        claude_cwd = await asyncio.to_thread(_proc_cwd, peer_claude_pid)
                         if claude_cwd is None or wt_real != claude_cwd:
                             self.audit.log(
                                 "shim_rejected",
@@ -1321,6 +1343,15 @@ class BridgeDaemon:
         )
 
     async def stop(self) -> None:
+        if self._pipe_server is not None:
+            # Remove pid file BEFORE releasing the pipe name so a new daemon's pid file is never deleted.
+            try:
+                self.config.pid_file_path.unlink()
+            except OSError:
+                pass
+            # Stop accepting and abort connected hooks/shims first so no handler outlives the store.
+            self._pipe_server.close()
+            self._pipe_server = None
         for t in (self._idle_task, self._tts_task, *list(self._bg_tasks)):
             if t is not None:
                 t.cancel()
@@ -1342,14 +1373,6 @@ class BridgeDaemon:
                 await asyncio.wait_for(self._ws_server.wait_closed(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
-        if self._pipe_server is not None:
-            # Remove pid file BEFORE releasing the pipe name so a new daemon's pid file is never deleted.
-            try:
-                self.config.pid_file_path.unlink()
-            except OSError:
-                pass
-            self._pipe_server.close()
-            self._pipe_server = None
         self.store.close()
 
 
@@ -1390,17 +1413,17 @@ async def run_forever() -> None:
         )
     )
     daemon = BridgeDaemon(cfg, speech=speech)
-    await daemon.start()
-    print(
-        f"[claude-watch-daemon] listening on {'wss' if cfg.use_tls else 'ws'}://{cfg.ws_bind_host}:{cfg.ws_bind_port} "
-        f"(pipe={cfg.bridge_pipe_name}, tls_sha256={daemon.tls_fingerprint[:16]}...)",
-        flush=True,
-    )
-
     try:
+        await daemon.start()
+        print(
+            f"[claude-watch-daemon] listening on {'wss' if cfg.use_tls else 'ws'}://{cfg.ws_bind_host}:{cfg.ws_bind_port} "
+            f"(pipe={cfg.bridge_pipe_name}, tls_sha256={daemon.tls_fingerprint[:16]}...)",
+            flush=True,
+        )
         # Ctrl+C makes asyncio.run cancel this wait; the finally block then shuts down cleanly.
         await asyncio.Event().wait()
     finally:
+        # Also runs when start() fails part-way (speech preload, port in use), releasing pipe, pid file and store.
         await daemon.stop()
 
 

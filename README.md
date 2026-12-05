@@ -15,7 +15,7 @@ Private, single-operator, **standalone Galaxy Watch app (zero custom phone compa
 
 ## 1. Setup on Windows 11 (e.g. GEEKOM A8 Max)
 
-Requires Python 3.12 (`uv` shown; `python -m venv` works too), **Git for Windows** (Claude Code runs hooks in Git Bash), and `claude.exe` logged into your Claude Pro/Max account.
+Requires Python 3.12 (`uv` shown; `python -m venv` works too), **Git for Windows** (Claude Code runs hooks in Git Bash), and `claude.exe` logged into your Claude Pro/Max account. Clone to a path without spaces (or on a volume with 8.3 short names): hook commands must parse identically in Git Bash, PowerShell and cmd, and the launch scripts refuse paths that would need quoting.
 
 ```powershell
 git clone git@github.com:vitamin3615/claude-watch.git
@@ -36,12 +36,14 @@ uv pip install --python .venv\Scripts\python.exe -e ".\host[speech,dev]"
 
 ## 2. Network: Firewall + Tailscale
 
-1. **Allow the watch to reach port 8765** (PowerShell as Administrator, once):
+1. **Allow the watch to reach port 8765** (PowerShell as Administrator, once). Scope each rule to its adapter so the port stays closed on other networks and on non-Tailscale CGNAT ranges:
    ```powershell
-   New-NetFirewallRule -DisplayName 'Claude Watch bridge (TCP 8765)' -Direction Inbound -Protocol TCP `
-     -LocalPort 8765 -RemoteAddress LocalSubnet,100.64.0.0/10 -Action Allow
+   New-NetFirewallRule -Name ClaudeWatchLan -DisplayName 'Claude Watch bridge (Wi-Fi LAN)' -Direction Inbound `
+     -Protocol TCP -LocalPort 8765 -InterfaceAlias 'Wi-Fi' -RemoteAddress LocalSubnet -Action Allow
+   New-NetFirewallRule -Name ClaudeWatchTailscale -DisplayName 'Claude Watch bridge (Tailscale)' -Direction Inbound `
+     -Protocol TCP -LocalPort 8765 -InterfaceAlias 'Tailscale' -RemoteAddress 100.64.0.0/10 -Action Allow
    ```
-   If Windows also pops a firewall prompt for `python.exe`, allow it; cancelling creates a block rule that overrides the allow rule.
+   If your home Wi-Fi is marked Private you can add `-Profile Private` to the first rule. If Windows also pops a firewall prompt for `python.exe`, allow it; cancelling creates a block rule that overrides the allow rule.
 2. **(Optional, for using the Watch while out):** install Tailscale for Windows (`winget install Tailscale.Tailscale`), sign in, and install the **Tailscale** app on your Samsung phone with the same account. `tailscale ip -4` prints your Tailscale IP.
 
 ---
@@ -113,7 +115,7 @@ Interactive 60 fps browser preview of the animated Watch logo: open `preview/log
 ## 6. Optional Security Floor & Emergency Kill Switch
 
 - **Optional machine-wide secret floor:** Watch hooks are scoped per session via `--settings` from `launch_code.ps1`/`launch_chat.ps1`, so normal Claude sessions are untouched. For an extra machine-wide deny floor on `~/.claude-watch/**` and `~/.ssh/**`, copy `host\scripts\managed-settings.example.json` (as Administrator) to `C:\Program Files\ClaudeCode\managed-settings.json`.
-- **Sandbox:** Code mode requests Claude Code's command sandbox. Where it is unavailable, Claude Code warns and runs commands unsandboxed; every `Bash`/`PowerShell` call stays Tier 2 (never approvable on the wrist).
+- **Sandbox & trust boundary:** Code mode requests Claude Code's command sandbox. Where it is unavailable, Claude Code warns and runs commands unsandboxed; every `Bash`/`PowerShell` call stays Tier 2 (never approvable on the wrist). An approved command then runs as you, inside the same trust boundary as the daemon: it could forge hook messages (a forged hook racing a real one escalates to Tier 2 as "ambiguous", but one sent alone is accepted) or edit the venv outright. Approve shell commands, especially long-running/background ones, as carefully as you would at the terminal. Other Windows users and Low-integrity (sandboxed) processes are kept out by the owner-only pipe/folder ACLs, the integrity label, and the clients' daemon-PID check.
 - **Emergency revoke (lost watch):**
   ```powershell
   .venv\Scripts\python host\scripts\revoke_watch.py

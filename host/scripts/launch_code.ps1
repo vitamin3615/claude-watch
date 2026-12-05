@@ -9,9 +9,14 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Python = if ($env:CLAUDE_WATCH_PYTHON) { $env:CLAUDE_WATCH_PYTHON } else { Join-Path $RepoRoot '.venv\Scripts\python.exe' }
 if (-not (Test-Path $Python)) { throw "[launch_code] Install the venv first ($Python missing)." }
 
-$ProjectDir = (Resolve-Path $ProjectDir).Path
-git -C $ProjectDir rev-parse --is-inside-work-tree *> $null
-if ($LASTEXITCODE -ne 0) { throw "[launch_code] $ProjectDir is not a git repository." }
+# No trailing "\": PowerShell 5.1 would pass "C:\a b\" to native programs, which read \" as a literal quote.
+$ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path.TrimEnd('\')
+# Windows PowerShell 5.1 turns redirected native stderr into terminating errors under 'Stop'.
+$ErrorActionPreference = 'Continue'
+git -C $ProjectDir rev-parse --is-inside-work-tree 2>$null | Out-Null
+$IsRepo = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+if (-not $IsRepo) { throw "[launch_code] $ProjectDir is not a git repository." }
 
 $WorktreeBase = if ($env:CLAUDE_WATCH_WORKTREE_BASE) { $env:CLAUDE_WATCH_WORKTREE_BASE } else { Join-Path $HOME 'claude-watch-worktrees' }
 New-Item -ItemType Directory -Force $WorktreeBase | Out-Null

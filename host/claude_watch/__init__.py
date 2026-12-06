@@ -1,3 +1,3 @@
-"""Claude Watch Host Bridge — Phase 1."""
+"""Claude Watch Host Bridge."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

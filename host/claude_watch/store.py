@@ -441,27 +441,36 @@ class StateStore:
         max_10m: int = 12,
         max_1h: int = 50,
         stale_expiry_s: float = 600.0,
+        protected_session_ids: set[str] | None = None,
     ) -> tuple[bool, str]:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            # Auto-expire any orphaned turns older than stale_expiry_s (prevents permanent deadlock!)
-            self._conn.execute(
-                "UPDATE turn_history SET completed_at = ? WHERE completed_at IS NULL AND started_at < ?",
-                (now, now - stale_expiry_s),
-            )
+            # Auto-expire orphaned turns using sentinel completed_at = 0.0 (never triggers 3s cooldown & never rolls back!)
+            if protected_session_ids:
+                placeholders = ",".join("?" for _ in protected_session_ids)
+                self._conn.execute(
+                    f"UPDATE turn_history SET completed_at = 0.0 WHERE completed_at IS NULL AND started_at < ? AND session_id NOT IN ({placeholders})",
+                    (now - stale_expiry_s, *protected_session_ids),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE turn_history SET completed_at = 0.0 WHERE completed_at IS NULL AND started_at < ?",
+                    (now - stale_expiry_s,),
+                )
 
             in_flight = self._conn.execute(
                 "SELECT COUNT(*) FROM turn_history WHERE completed_at IS NULL"
             ).fetchone()[0]
             if in_flight >= max_in_flight:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
                 return False, "max_in_flight_reached"
 
+            # Check inter-turn cooldown strictly against genuinely completed turns (completed_at > 0.0)
             last_completed = self._conn.execute(
-                "SELECT MAX(completed_at) FROM turn_history WHERE completed_at IS NOT NULL"
+                "SELECT MAX(completed_at) FROM turn_history WHERE completed_at > 0.0"
             ).fetchone()[0]
             if last_completed is not None and (now - last_completed) < cooldown_s:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
                 return False, "inter_turn_cooldown_active"
 
             cnt_10m = self._conn.execute(
@@ -469,7 +478,7 @@ class StateStore:
                 (now - 600.0,),
             ).fetchone()[0]
             if cnt_10m >= max_10m:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
                 return False, "rate_limit_10m_exceeded"
 
             cnt_1h = self._conn.execute(
@@ -477,7 +486,7 @@ class StateStore:
                 (now - 3600.0,),
             ).fetchone()[0]
             if cnt_1h >= max_1h:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
                 return False, "rate_limit_1h_exceeded"
 
             self._conn.execute(
@@ -500,8 +509,8 @@ class StateStore:
             (ts, turn_id),
         )
 
-    def finish_session_turns(self, session_id: str, now: float | None = None) -> None:
-        ts = now if now is not None else time.time()
+    def finish_session_turns(self, session_id: str, now: float | None = None, *, apply_cooldown: bool = False) -> None:
+        ts = (now if now is not None else time.time()) if apply_cooldown else 0.0
         self._conn.execute(
             "UPDATE turn_history SET completed_at = ? WHERE session_id = ? AND completed_at IS NULL",
             (ts, session_id),
@@ -510,13 +519,18 @@ class StateStore:
     def abort_turn(self, turn_id: str) -> None:
         """Delete an un-delivered local turn (e.g. failed local STT) so it doesn't burn ToS rate limits."""
         self._conn.execute(
-            "DELETE FROM turn_history WHERE turn_id = ? AND completed_at IS NULL",
+            "DELETE FROM turn_history WHERE turn_id = ?",
             (turn_id,),
         )
 
+    def is_turn_in_flight(self, turn_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM turn_history WHERE turn_id = ? AND completed_at IS NULL",
+            (turn_id,),
+        ).fetchone()
+        return row is not None
+
     def clear_stale_in_flight(self, now: float | None = None) -> None:
-        ts = now if now is not None else time.time()
         self._conn.execute(
-            "UPDATE turn_history SET completed_at = ? WHERE completed_at IS NULL",
-            (ts, ),
+            "UPDATE turn_history SET completed_at = 0.0 WHERE completed_at IS NULL",
         )

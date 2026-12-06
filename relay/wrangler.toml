@@ -1,0 +1,17 @@
+# Zero-Knowledge Cloudflare Workers + SQLite Durable Object WebSocket Hibernation Relay ($0 Free Plan, No CC!)
+# Tip: Before deploying, personalize `name` to a random unguessable string (e.g. `cw-relay-9f4k2m8x`)
+# and set the edge pre-auth gate secret with:
+#   npx wrangler secret put RELAY_GATE_SECRET
+name = "claude-watch-relay"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "RELAY_ROOM"
+class_name = "RelayRoom"
+
+# SQLite-backed Durable Objects are included on Cloudflare's Workers Free Plan (no credit card required).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -18,30 +19,43 @@ from claude_watch.crypto import (
     generate_pair_code,
     read_existing_tls_spki_sha256,
 )
+from claude_watch.e2ee import detect_primary_lan_ip
 from claude_watch.store import AuditLogger, StateStore
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Pair a standalone Galaxy Watch with 80-bit FPs & live mutual SAS confirmation")
-    ap.add_argument("--lan-ip", required=True, help="Workstation Home Wi-Fi LAN IP (e.g. 192.168.1.50)")
-    ap.add_argument("--tailscale-ip", default="", help="Optional Workstation Tailscale IP (e.g. 100.88.12.34)")
+    ap = argparse.ArgumentParser(description="Pair a standalone Galaxy Watch via Zero-Knowledge Relay and/or Home Wi-Fi LAN")
+    ap.add_argument("--lan-ip", default="", help="Optional Workstation Home Wi-Fi LAN IP (auto-detected if omitted)")
+    ap.add_argument("--relay-url", default="", help="Optional Cloudflare DO Relay URL (auto-loaded from ~/.claude-watch/relay.json)")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--ttl", type=int, default=180, help="Pairing window TTL in seconds (default 180)")
+    ap.add_argument("--ttl", type=int, default=180, help="Pairing window TTL in seconds (default 180, range 30-300)")
     ap.add_argument("--non-interactive", action="store_true", help="Skip interactive Host [y/N] SAS confirmation prompt (less secure)")
     args = ap.parse_args()
+    if args.ttl < 30 or args.ttl > 300:
+        ap.error("--ttl must be between 30 and 300 seconds.")
 
-    if "x" in args.lan_ip.lower() or "x" in args.tailscale_ip.lower():
-        ap.error("Pass real IP addresses, not placeholder values like 100.x.y.z.")
+    lan_ip = args.lan_ip.strip() or detect_primary_lan_ip() or "127.0.0.1"
+    if "x" in lan_ip.lower():
+        ap.error("Pass a real IP address, not a placeholder like 100.x.y.z.")
 
-    extra_sans = tuple(ip for ip in (args.lan_ip, args.tailscale_ip) if ip)
-    cfg = HostConfig(ws_bind_host=args.lan_ip, ws_bind_port=args.port, tls_extra_sans=extra_sans)
+    cfg = HostConfig(ws_bind_host=lan_ip, ws_bind_port=args.port, tls_extra_sans=(lan_ip,))
     cfg.ensure_dirs()
     host_keys = EcdsaKeyPair.load_or_create(cfg.host_key_path)
+
+    relay_url = args.relay_url.strip()
+    gate_secret = ""
+    if cfg.relay_config_path.exists():
+        try:
+            rdata = json.loads(cfg.relay_config_path.read_text(encoding="utf-8"))
+            relay_url = relay_url or str(rdata.get("relay_url", ""))
+            gate_secret = str(rdata.get("gate_secret", ""))
+        except Exception:
+            pass
 
     # Read-only on existing TLS cert so we NEVER rotate or overwrite the live daemon's cert on disk!
     tls_fp = read_existing_tls_spki_sha256(cfg.tls_cert_path)
     if tls_fp is None:
-        tls_fp = ensure_self_signed_tls_cert(cfg.tls_cert_path, cfg.tls_key_path, args.lan_ip, extra_sans=extra_sans)
+        tls_fp = ensure_self_signed_tls_cert(cfg.tls_cert_path, cfg.tls_key_path, lan_ip, extra_sans=(lan_ip,))
 
     nonce = generate_nonce_b64(32)
     pair_code = generate_pair_code()
@@ -57,24 +71,26 @@ def main() -> None:
             pair_code=pair_code,
             require_host_confirm=require_confirm,
         )
-        audit.log("pairing_challenge_created", {"expires_at": expires_at, "lan_ip": args.lan_ip, "require_host_confirm": require_confirm})
+        audit.log("pairing_challenge_created", {"expires_at": expires_at, "lan_ip": lan_ip, "relay": bool(relay_url), "require_host_confirm": require_confirm})
 
         host_pub = host_keys.public_spki_b64()
         tls_fp_80 = format_fingerprint_80(tls_fp, is_hex=True)
         host_fp_80 = format_fingerprint_80(host_pub, is_hex=False)
 
         print("================================================================")
-        print(f"  CLAUDE WATCH STANDALONE PAIRING (valid {args.ttl}s, max 3 tries)")
+        print(f"  CLAUDE WATCH v2 STANDALONE PAIRING (valid {args.ttl}s, max 3 tries)")
         print("================================================================")
-        print(f"  Home Wi-Fi Host  : {args.lan_ip}:{args.port}")
-        if args.tailscale_ip:
-            print(f"  Tailscale Host   : {args.tailscale_ip}:{args.port}")
+        if relay_url:
+            print(f"  Relay WSS URL    : {relay_url}")
+            if gate_secret:
+                print(f"  Relay Gate Key   : {gate_secret}")
+        print(f"  Home Wi-Fi Host  : {lan_ip}:{args.port}")
         print(f"  6-Digit Code     : {pair_code}")
         print(f"  TLS SPKI (80-bit): {tls_fp_80}")
         print(f"  Host Key (80-bit): {host_fp_80}")
         print("----------------------------------------------------------------")
-        print("1. On your Galaxy Watch -> enter Host IP + 6-Digit Code -> Connect.")
-        print("2. Verify the 80-bit TLS & Host fingerprints match on your Watch.")
+        print("1. On your Galaxy Watch -> enter Relay URL + Gate Key (or LAN IP:Port) + 6-Digit Code.")
+        print("2. Verify the 80-bit Host fingerprint & mutual 6-digit SAS match on your Watch.")
         if not require_confirm:
             print("3. Tap Confirm on your Watch (--non-interactive enabled).")
             print("================================================================")

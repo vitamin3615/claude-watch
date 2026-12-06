@@ -12,7 +12,7 @@ object OpusFramer {
     const val HEADER_BYTES = 4
     const val MAX_SINGLE_FRAME_BYTES = 1500
     const val MAX_TOTAL_FRAMES = 6000
-    const val MAX_TOTAL_BYTES = 2 * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 512 * 1024
 
     fun pack(frames: List<ByteArray>, startSeq: Int = 0, maxBytes: Int = MAX_TOTAL_BYTES): ByteArray {
         require(frames.isNotEmpty() && frames.size <= MAX_TOTAL_FRAMES) { "Invalid Opus frame count: ${frames.size}" }

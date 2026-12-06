@@ -2,45 +2,164 @@ package com.claudewatch.wear
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.wear.ongoing.OngoingActivity
+import androidx.wear.ongoing.Status
 
 /**
- * Android 14/15 (Wear OS 5/6) compliant microphone Foreground Service.
- * Started STRICTLY from visible TOP MainActivity during PTT and stopped cleanly via context.stopService().
+ * Wear OS 5/6 (`targetSdk=35`) active-turn & Hands-Free Conversation Foreground Service
+ * with Wear OS `OngoingActivity`.
+ *
+ * v0.3.4 hardened:
+ * - Strictly satisfies Android 12-15 `startForegroundService()` -> `startForeground()` contract
+ *   even if `FOREGROUND_SERVICE_TYPE_MICROPHONE` fails from background (falls back to `MEDIA_PLAYBACK`
+ *   before stopping, completely eliminating `ForegroundServiceDidNotStartInTimeException`!).
+ * - Avoids redundant `startForegroundService()` / `startForeground()` re-entry when already in foreground
+ *   with the required FGS type (prevents background Live-mode FGS kills on Galaxy Watch screen-off).
+ * - Auto-stop checks `isRecording() || isPlaying() || isSpeaking()` before tearing down.
  */
 class PttForegroundService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var inForeground: Boolean = false
+
+    private val idleStopRunnable = object : Runnable {
+        override fun run() {
+            val audio = WatchAudioPipeline.getInstance(applicationContext)
+            val tts = WatchTtsManager.getInstance(applicationContext)
+            if (audio.isRecording() || audio.isPlaying() || tts.isSpeaking()) {
+                mainHandler.postDelayed(this, 30_000L)
+                return
+            }
+            isRunning = false
+            isMicTypeActive = false
+            onServiceAutoStopped?.invoke()
+            stopSelf()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Claude Watch Voice PTT", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Claude Watch Active Turn", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Claude Watch")
-            .setContentText("Listening (Push-to-Talk)...")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true)
-            .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        val mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_MIC
+        val wantMic = mode == MODE_MIC || mode == MODE_CONVERSATION
+        val statusText = when (mode) {
+            MODE_CONVERSATION -> "Live conversation..."
+            MODE_PLAYBACK -> "Claude speaking..."
+            else -> "Listening..."
         }
+        val touchIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notifBuilder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Claude Watch")
+            .setContentText(statusText)
+            .setSmallIcon(R.drawable.ic_complication_claude)
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setContentIntent(touchIntent)
+
+        runCatching {
+            val ongoingStatus = Status.Builder().addTemplate(statusText).build()
+            val ongoing = OngoingActivity.Builder(applicationContext, NOTIF_ID, notifBuilder)
+                .setStaticIcon(R.drawable.ic_complication_claude)
+                .setTouchIntent(touchIntent)
+                .setStatus(ongoingStatus)
+                .build()
+            ongoing.apply(applicationContext)
+        }
+
+        val notif = notifBuilder.build()
+
+        // Already running in foreground with compatible FGS type: just update notification & timer!
+        if (inForeground && (!wantMic || isMicTypeActive)) {
+            runCatching {
+                getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
+            }
+            rescheduleAutoStop(mode)
+            return START_NOT_STICKY
+        }
+
+        val startedOk = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val fgType = if (wantMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                }
+                startForeground(NOTIF_ID, notif, fgType)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            inForeground = true
+            isRunning = true
+            isMicTypeActive = wantMic
+            true
+        }.getOrDefault(false)
+
+        if (!startedOk) {
+            if (!inForeground) {
+                // CRITICAL Android 15 fix: satisfy startForegroundService() contract with MEDIA_PLAYBACK
+                // before stopping so the system NEVER throws ForegroundServiceDidNotStartInTimeException!
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    } else {
+                        startForeground(NOTIF_ID, notif)
+                    }
+                    inForeground = true
+                }
+                isRunning = false
+                isMicTypeActive = false
+                onServiceAutoStopped?.invoke()
+                stopSelf()
+            } else {
+                // Already in MEDIA_PLAYBACK foreground; failed to upgrade to MICROPHONE from background.
+                // Keep active TTS playback alive and signal Live mode to pause cleanly!
+                isMicTypeActive = false
+                onServiceAutoStopped?.invoke()
+            }
+            return START_NOT_STICKY
+        }
+
+        rescheduleAutoStop(mode)
         return START_NOT_STICKY
     }
 
+    private fun rescheduleAutoStop(mode: String) {
+        mainHandler.removeCallbacks(idleStopRunnable)
+        val keepAliveMs = when (mode) {
+            MODE_CONVERSATION -> 120_000L
+            MODE_PLAYBACK -> 45_000L
+            else -> 60_000L
+        }
+        mainHandler.postDelayed(idleStopRunnable, keepAliveMs)
+    }
+
     override fun onDestroy() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        mainHandler.removeCallbacks(idleStopRunnable)
+        inForeground = false
+        isRunning = false
+        isMicTypeActive = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 
@@ -49,14 +168,50 @@ class PttForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "cw_ptt_mic"
         private const val NOTIF_ID = 2001
+        private const val EXTRA_MODE = "mode"
+        const val MODE_MIC = "mic"
+        const val MODE_PLAYBACK = "playback"
+        const val MODE_CONVERSATION = "conversation"
 
-        fun startFromVisibleActivity(context: Context) {
-            context.startForegroundService(Intent(context, PttForegroundService::class.java))
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var isMicTypeActive: Boolean = false
+            private set
+
+        @Volatile
+        var onServiceAutoStopped: (() -> Unit)? = null
+
+        fun startFromVisibleActivity(context: Context, mode: String = MODE_MIC): Boolean {
+            val wantMic = mode == MODE_MIC || mode == MODE_CONVERSATION
+            if (isRunning && (!wantMic || isMicTypeActive)) {
+                extendIfRunning(context, mode)
+                return true
+            }
+            return runCatching {
+                val intent = Intent(context, PttForegroundService::class.java).putExtra(EXTRA_MODE, mode)
+                context.startForegroundService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        /** Safely refresh keep-alive if FGS is already running (never crashes from background on API 35). */
+        fun extendIfRunning(context: Context, mode: String) {
+            if (!isRunning) return
+            runCatching {
+                val intent = Intent(context, PttForegroundService::class.java).putExtra(EXTRA_MODE, mode)
+                context.startService(intent)
+            }
         }
 
         fun stop(context: Context) {
-            // Use stopService (NEVER startService(ACTION_STOP) which throws IllegalStateException in background!)
-            context.stopService(Intent(context, PttForegroundService::class.java))
+            isRunning = false
+            isMicTypeActive = false
+            runCatching {
+                context.stopService(Intent(context, PttForegroundService::class.java))
+            }
         }
     }
 }

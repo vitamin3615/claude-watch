@@ -62,6 +62,7 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
         ws_bind_host="127.0.0.1",
         ws_bind_port=18776,
         use_tls=True,
+        tts_mode="watch",  # Converged v2: zero PC TTS, streams tts_chunk via MessageDisplay!
         inter_turn_cooldown_seconds=0.1,
         watch_tap_guard_ms=200,
         require_claude_parent=True,  # Real SO_PEERCRED + /proc parent-PID binding!
@@ -95,15 +96,30 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
     settings_json.write_text(
         json.dumps(
             {
-                "permissions": {"allow": ["mcp__watch-channel__reply"]},
+                "permissions": {
+                    "defaultMode": "default",
+                    "allow": ["mcp__watch-channel__reply"],
+                    "ask": ["Bash(*)"],
+                },
                 "hooks": {
-                    "PermissionRequest": [
+                    "PreToolUse": [
                         {
                             "matcher": "*",
                             "hooks": [
                                 {
                                     "type": "command",
-                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} {py_bin} -I -m claude_watch.hooks permission_request",
+                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} CLAUDE_WATCH_PRETOOL_LONGPOLL=1 {py_bin} -I -m claude_watch.hooks pre_tool_use",
+                                    "timeout": 120,
+                                }
+                            ],
+                        }
+                    ],
+                    "MessageDisplay": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} {py_bin} -I -m claude_watch.hooks message_display",
                                     "timeout": 2,
                                 }
                             ],
@@ -121,6 +137,18 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
                             ],
                         }
                     ],
+                    "Stop": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": f"CLAUDE_WATCH_RUN_DIR={cw_run} {py_bin} -I -m claude_watch.hooks stop",
+                                    "timeout": 2,
+                                }
+                            ],
+                        }
+                    ],
                 },
             }
         )
@@ -130,6 +158,7 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
+    env["MCP_PROTOCOL_NEGOTIATION"] = "legacy"
     proc = subprocess.Popen(
         [
             "claude",
@@ -208,7 +237,7 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
             p_env = json.loads(await asyncio.wait_for(ws.recv(), 5.0))
             assert p_env["body"]["type"] == "pair_ok"
 
-            audio = pack_opus_frames([b"MOCKTXT:Use the Read tool then the Edit tool (never Bash) on app.py to replace 'hello' with 'galaxy_hardened', then call reply with DONE_HARDENED."])
+            audio = pack_opus_frames([b"MOCKTXT:Use the Read tool then the Edit tool (never Bash) on app.py to replace 'hello' with 'galaxy_hardened', then reply with a single line starting with '>> ' saying DONE_HARDENED."])
             ts_now = int(time.time())
             ptt_sig = watch.sign_b64(build_ptt_signing_bytes(
                 session_id="live-code-1", turn_id="live-t1", monotonic_seq=1, mode="code",
@@ -244,12 +273,14 @@ async def _run_live_claude_code_e2e(tmp_path: Path):
                         "monotonic_seq": 2, "decision": "allow", "watch_sig": sig,
                     }))
                     approved_edit = True
+                elif body["type"] == "tts_chunk" and not body.get("is_whisper", False):
+                    got_reply = True
                 elif body["type"] == "reply_audio":
                     got_reply = True
 
             audit_dump = cfg.audit_log_path.read_text() if cfg.audit_log_path.exists() else ""
             assert approved_edit, f"Did not receive Tier 1 Edit approval card. audit:\n{audit_dump}"
-            assert got_reply, "Did not receive spoken reply_audio from live Claude"
+            assert got_reply, "Did not receive streamed tts_chunk from live Claude MessageDisplay"
             assert "galaxy_hardened" in (repo / "app.py").read_text()
     finally:
         try:

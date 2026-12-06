@@ -11,7 +11,9 @@ Hardened & Latency-Optimized:
 from __future__ import annotations
 
 import io
+import logging
 import struct
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,10 +22,12 @@ from typing import Protocol, Sequence
 import av
 import numpy as np
 
+_LOG = logging.getLogger("claude_watch.speech")
+
 OPUS_FRAME_HEADER = struct.Struct(">HH")  # [uint16_be len][uint16_be seq]
 MAX_SINGLE_OPUS_FRAME_BYTES = 1500
 MAX_TOTAL_OPUS_FRAMES = 6000
-MAX_TOTAL_OPUS_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_OPUS_BYTES = 512 * 1024  # Aligned with OpusFramer & Relay 960 KiB frame limit
 
 
 class OpusFramingError(ValueError):
@@ -220,7 +224,10 @@ class LocalSpeechEngine:
         self.whisper_compute_type = whisper_compute_type
         self.piper_voice_path = piper_voice_path
         self._whisper = None
+        self._whisper_active_device: str = ""
         self._piper_voice = None
+        self._whisper_lock = threading.Lock()
+        self._piper_lock = threading.Lock()
 
     def _resolve_whisper_settings(self) -> tuple[str, str, str]:
         has_cuda = False
@@ -236,19 +243,33 @@ class LocalSpeechEngine:
         else:
             compute = self.whisper_compute_type
         if self.whisper_model_name == "auto":
-            # GPU: large-v3-turbo; fast CPU (e.g. GEEKOM A8 Max Ryzen Zen 4 AVX-512): base.en (~150-300ms!)
-            model = "large-v3-turbo" if device == "cuda" else "base.en"
+            # GPU: large-v3-turbo; CPU (e.g. AMD Zen 4 AVX-512): multilingual `small` int8 (supports EN+ZH!)
+            model = "large-v3-turbo" if device == "cuda" else "small"
         else:
             model = self.whisper_model_name
         return model, device, compute
 
     def preload(self) -> None:
         """Warm both Whisper and Piper into RAM/VRAM at daemon start (~0ms cold start on turns)."""
-        self._get_whisper()
+        with self._whisper_lock:
+            self._get_whisper_locked()
         if self.piper_voice_path and Path(self.piper_voice_path).exists():
-            self._get_piper()
+            with self._piper_lock:
+                self._get_piper_locked()
 
-    def _get_whisper(self):
+    def _load_cpu_whisper_locked(self, cpu_threads: int):
+        from faster_whisper import WhisperModel  # type: ignore
+        fallback_model = "small" if self.whisper_model_name == "auto" else self.whisper_model_name
+        model = WhisperModel(
+            fallback_model,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=cpu_threads,
+        )
+        self._whisper_active_device = "cpu"
+        return model
+
+    def _get_whisper_locked(self):
         if self._whisper is None:
             import os
             from faster_whisper import WhisperModel  # type: ignore
@@ -262,17 +283,15 @@ class LocalSpeechEngine:
                     compute_type=compute,
                     cpu_threads=cpu_threads,
                 )
-            except Exception:
-                fallback_model = "base.en" if self.whisper_model_name == "auto" else model
-                self._whisper = WhisperModel(
-                    fallback_model,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=cpu_threads,
-                )
+                self._whisper_active_device = device
+            except Exception as exc:
+                if device == "cpu":
+                    raise
+                _LOG.warning("CUDA Whisper init failed (%s); falling back to multilingual CPU int8", exc)
+                self._whisper = self._load_cpu_whisper_locked(cpu_threads)
         return self._whisper
 
-    def _get_piper(self):
+    def _get_piper_locked(self):
         if self._piper_voice is None:
             if not self.piper_voice_path or not Path(self.piper_voice_path).exists():
                 raise RuntimeError(
@@ -283,26 +302,66 @@ class LocalSpeechEngine:
             self._piper_voice = PiperVoice.load(self.piper_voice_path)
         return self._piper_voice
 
+    def _run_whisper_transcribe(self, model, audio_np: np.ndarray, hotwords: str) -> str:
+        is_multi = bool(getattr(getattr(model, "model", None), "is_multilingual", True))
+        kwargs: dict[str, object] = {
+            "beam_size": 2,
+            "temperature": 0.0,
+            "condition_on_previous_text": False,
+            "vad_filter": True,
+            "vad_parameters": {
+                "min_speech_duration_ms": 150,
+                "min_silence_duration_ms": 500,
+                "speech_pad_ms": 250,
+            },
+            "no_speech_threshold": 0.6,
+            "log_prob_threshold": -1.0,
+            "compression_ratio_threshold": 2.4,
+            "hotwords": hotwords or None,
+        }
+        if is_multi:
+            kwargs["multilingual"] = True
+        segments, _ = model.transcribe(audio_np, **kwargs)
+        kept: list[str] = []
+        for seg in segments:
+            txt = seg.text.strip()
+            if not txt or not any(ch.isalnum() for ch in txt):
+                continue
+            if getattr(seg, "no_speech_prob", 0.0) > 0.6:
+                continue
+            if getattr(seg, "avg_logprob", 0.0) < -1.0:
+                continue
+            if getattr(seg, "compression_ratio", 0.0) > 2.4:
+                continue
+            kept.append(txt)
+        return " ".join(kept).strip()
+
     def transcribe_framed_opus(self, framed_opus: bytes, initial_prompt: str = "") -> str:
+        import os
         audio_np = decode_framed_opus_to_float32_np(framed_opus, sample_rate=16000)
         if audio_np.size == 0:
             return ""
-        model = self._get_whisper()
-        segments, _ = model.transcribe(
-            audio_np,
-            beam_size=1,
-            vad_filter=True,
-            initial_prompt=initial_prompt or None,
-        )
-        return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        hotwords = initial_prompt.strip()
+        with self._whisper_lock:
+            model = self._get_whisper_locked()
+            try:
+                return self._run_whisper_transcribe(model, audio_np, hotwords)
+            except Exception as exc:
+                if self._whisper_active_device != "cuda":
+                    raise
+                _LOG.warning("CUDA Whisper transcribe failed (%s); switching to multilingual CPU int8", exc)
+                cpu_threads = min(8, os.cpu_count() or 4)
+                self._whisper = self._load_cpu_whisper_locked(cpu_threads)
+                return self._run_whisper_transcribe(self._whisper, audio_np, hotwords)
 
     def synthesize_to_framed_opus(self, text: str) -> bytes:
         clean_text = text.strip()[:600]
         if not clean_text:
             clean_text = "Done."
-        voice = self._get_piper()
-        sr = int(getattr(voice.config, "sample_rate", 22050))
-        raw_chunks = [chunk.audio_int16_bytes for chunk in voice.synthesize(clean_text)]
+        with self._piper_lock:
+            voice = self._get_piper_locked()
+            sr = int(getattr(voice.config, "sample_rate", 22050))
+            raw_chunks = [chunk.audio_int16_bytes for chunk in voice.synthesize(clean_text)]
         pcm = b"".join(raw_chunks)
         if not pcm:
             # Non-phonemic text ("...", emojis) -> 100ms silence fallback instead of crashing

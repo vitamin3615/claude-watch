@@ -1,114 +1,258 @@
-# Claude Watch — Standalone Samsung Galaxy Watch (Wear OS 5/6) + Remote-Controlled Claude Code
+# Claude Watch v1.0.0
 
-Private, single-operator, **standalone Galaxy Watch app (zero custom phone companion APK, no earbuds required)** for conversing with your unmodified local `claude` CLI using your own Claude Pro/Max subscription — with **zero API keys** and **zero Anthropic credentials ever leaving your workstation**.
+**Standalone Samsung Galaxy Watch (Wear OS 5/6) voice client + remote host bridge for local `claude` CLI.**
 
-## Highlights
-- **Standalone Watch-Only:** Connects directly over **Home Wi-Fi** (`wss://<HOME_LAN_IP>:8765`) or via **Bluetooth through your phone + Tailscale** (`wss://<TAILSCALE_IP>:8765`) when you're out and about.
-- **Speaker-First & Animated Logo:** Built-in Galaxy Watch mic + speaker (plus 1-tap Mute/Text-Only) with a custom Claude-inspired animated logo that reacts live to your voice while listening, sweeps its watch bezel while Claude thinks, and blooms with Claude's speaker audio.
-- **Two Modes:**
-  - **Code Mode:** Live interactive `claude --remote-control` in an isolated git worktree (`~/claude-watch-worktrees`), with strict off-LLM-context 3-tier tool approval (`Tier 1` scoped source edits approvable once on wrist; `Tier 2` `Bash`, `git push`, build/CI/secret files hard-blocked on wrist with 1-tap phone handoff to the official Claude app).
-  - **Chat (Restricted) Mode:** Isolated `claude --model claude-sonnet-5-5 --effort low --restricted --tools ""` in an empty directory with zero file/shell tools for ultrafast everyday voice Q&A.
-- **Hardware-Adaptive Local Speech:** Automatically uses CUDA `large-v3-turbo` (`float16`) on NVIDIA GPUs, or fast 8-thread CPU `int8` (`base.en` ~200–320 ms, optional `--whisper-model small.en`) on AMD/Intel mini PCs (e.g., GEEKOM A8 Max) + CPU-native Piper ONNX TTS (~130 ms).
-- **Hardened Security (2-Round Multi-Agent Audited):** Hardware-backed AndroidKeyStore ECDSA P-256 keys, TLS 1.3 SPKI pinning, 3-strike pairing burn + 80-bit fingerprints + live mutual 6-digit SAS confirmation on both PC & Watch, `SO_PEERCRED` parent-PID hook binding, and strict TOCTOU inode/symlink/hardlink verification.
+Talk directly to Claude Code from your wrist anywhere (home Wi-Fi, work, or LTE) using your existing **Claude Pro / Max subscription** — with **zero Anthropic API keys**, **zero custom phone companion APK**, **zero Tailscale**, **zero PC TTS models**, and **no earbuds required**.
 
 ---
 
-## 1. Quick Setup on a Fresh Home PC (Linux or WSL2, e.g. GEEKOM A8 Max)
+## Architecture & Security Highlights
+
+- **100% Standalone Watch App:** Connects directly to your server PC over **Home LAN** (500 ms fast probe) with automatic failover to a **$0 Zero-Knowledge Cloudflare Workers + SQLite Durable Objects Relay** (`relay/`, no credit card required).
+- **Mandatory End-to-End Encryption (E2EE):** Every WebSocket connection negotiates per-session **X25519 + HKDF-SHA256 + AES-256-GCM** signed by hardware-backed **AndroidKeyStore ECDSA P-256** (Watch) and **ECDSA P-256** (Host), plus mutual 6-digit SAS verification during pairing.
+- **Zero-API-Key Consumer CLI Sessions:** Runs your unmodified local `claude` CLI via interactive MCP channel sessions (`watch-channel`) with live sentence streaming (`MessageDisplay` C hook `cw_md_hook`).
+- **Speaker-First Hands-Free & Push-to-Talk:** Built-in Watch microphone (`AudioRecord` + energy VAD + 60 ms Opus) → local PC `faster-whisper` (`large-v3-turbo`, auto CUDA/CPU, lazy-loaded for zero idle VRAM) → Watch-native `TextToSpeech` (EN/ZH auto-tagged, `<20 ms` barge-in, full scrollable Response Reader with rotary bezel support).
+- **Safety Guardrails (Never 1-Tap `Bash` on Wrist):**
+  - **Tier 0 (Auto-allowed):** Read-only tools & web search.
+  - **Tier 1 (Wrist Approve/Deny):** Scoped file edits inside trusted worktrees with cryptographic approval cards (`PreToolUse` long-poll).
+  - **Tier 2 (Phone/Desk Review Only):** Shell/Bash & sensitive ops offer **Open on Phone**, **Skip & Keep Coding**, **Say Instead**, **Hold**, or **Deny**.
+- **Watch Face Complication:** Supports `SHORT_TEXT`, `LONG_TEXT`, `ICON` (`MONOCHROMATIC_IMAGE`), and `SMALL_IMAGE` slots for 1-tap launch right from your watch face.
+
+> **Important Samsung Watch Tip:** In the **Galaxy Wearable** app on your phone, keep notification mirroring for the official **Claude** phone app (`com.anthropic.claude`) **OFF** so phone notifications don't collide with `claude-watch` wrist approvals.
+
+---
+
+## Part 1 — Server Computer Setup (Ubuntu / Linux / WSL2)
+
+### Prerequisites
+- **Linux or Windows WSL2 (Ubuntu 22.04/24.04)** with Python 3.11+, `gcc`, and `git`
+- **Node.js 22+** (e.g. via `nvm`) and **`claude` CLI** logged into your Claude Pro/Max account (`claude login`)
+- *(Optional for NVIDIA GPU acceleration)* CUDA drivers available to Python (`faster-whisper` auto-detects CUDA float16 and falls back to CPU int8 automatically)
+- *(For building the Watch APK)* **JDK 21**, **Gradle 8.11+**, and **Android SDK Platform 35** (`ANDROID_HOME`)
+
+### Step 1: Clone & Install the Host Bridge
 
 ```bash
 git clone git@github.com:vitamin3615/claude-watch.git
 cd claude-watch
 
-# 1. Create isolated Python venv & install host bridge + local speech engines
+# Create isolated Python venv and install host bridge + local Whisper STT + test tools
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install -e "./host[speech,dev]"
 
-# 2. Download local Piper neural TTS voice (~60 MB)
-./host/scripts/setup_speech.sh
-
-# 3. Verify host unit & security regression tests
+# Verify host tests pass
 .venv/bin/pytest -v host/tests
+
+# Verify Cloudflare Relay tests pass (Node 22+)
+(cd relay && npm test)
 ```
 
-*(Ensure `claude` CLI is installed and logged into your Claude Pro/Max account on the machine.)*
+*(Note: `claude-watch` defaults to `--tts-mode watch`, using the Galaxy Watch's built-in TTS engine so you do **not** need any PC TTS models. Local Piper audio via `./host/scripts/setup_speech.sh` is optional.)*
+
+### Step 2: Deploy Your Private `$0` Cloudflare Relay (One-Time, ~2 Minutes)
+
+This lets your Watch connect from **anywhere** (home, office, LTE, Wi-Fi) without opening firewall ports or installing Tailscale.
+
+```bash
+# 1. Generate a random room ID and 32-byte gate secret (~/.claude-watch/relay.json, mode 0600)
+.venv/bin/python3 host/scripts/setup_relay.py --init
+
+# 2. Copy wrangler.toml to a gitignored local config and give it a random unguessable worker name
+cd relay
+cp wrangler.toml wrangler.local.toml
+# Edit `name = "cw-relay-<random-hex>"` in wrangler.local.toml (keep wrangler.local.toml gitignored!)
+
+# 3. Install Wrangler, sign into Cloudflare (Free plan, no credit card), set secret, and deploy
+npm install
+npx wrangler login
+npx wrangler secret put RELAY_GATE_SECRET --config wrangler.local.toml   # paste Gate Secret from step 1
+npx wrangler deploy --config wrangler.local.toml                         # note the https://<worker>.workers.dev URL
+
+# 4. Save your deployed Relay URL into ~/.claude-watch/relay.json
+cd ..
+.venv/bin/python3 host/scripts/setup_relay.py --relay-url wss://<your-worker>.workers.dev
+```
+
+*(Keep `~/.claude-watch/relay.json` and `relay/wrangler.local.toml` strictly private — both are gitignored.)*
+
+### Step 3: Run as a Persistent Background Service (`systemd --user`)
+
+Running the host bridge as a `systemd --user` service keeps Claude Watch always online — even when you close your terminal/IDE — and lazy-loads Whisper on first speech turn (**0 MB idle GPU VRAM**).
+
+1. Create `~/.config/systemd/user/claude-watch.service` (replace `<PATH_TO_REPO>` and your `PATH` if using `nvm`):
+
+```ini
+[Unit]
+Description=Claude Watch Host Bridge Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=<PATH_TO_REPO>
+# Include your Node/nvm bin dir so the daemon can spawn `claude` CLI directly:
+Environment="PATH=/home/<USER>/.nvm/versions/node/<NODE_VER>/bin:/home/<USER>/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Optional: if behind a corporate TLS inspection proxy (e.g. Zscaler), point to your combined CA bundle:
+# Environment="NODE_EXTRA_CA_CERTS=/home/<USER>/ca_certs/combined-ca-bundle.pem"
+# Environment="CURL_CA_BUNDLE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
+# Environment="SSL_CERT_FILE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
+# Environment="REQUESTS_CA_BUNDLE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
+ExecStart=<PATH_TO_REPO>/.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+2. Enable and start the daemon:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now claude-watch.service
+systemctl --user status claude-watch.service
+```
+
+*(On WSL2, ensure `systemd=true` is enabled in `/etc/wsl.conf`. To inspect live logs anytime: `journalctl --user -u claude-watch.service -f` or `tail -f ~/.claude-watch/audit.jsonl`.)*
+
+*(Or run manually in a terminal instead of systemd: `.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765`.)*
+
+### Step 4: Optional `cw` Command for Coding Sessions
+
+- **Chat mode (automatic):** Just speak from your Watch — if no session is open, the daemon auto-spawns a clean Chat session in an empty sandbox folder (`~/claude-watch-chat-empty`) so stray repo files never leak into casual Q&A.
+- **Coding mode (`cw`):** Symlink `host/scripts/cw` onto your `PATH` so you can launch any project terminal with Watch voice control + full PC MCP/plugin inheritance:
+  ```bash
+  ln -sf "$(pwd)/host/scripts/cw" ~/.local/bin/cw
+  cd /path/to/your/project
+  cw
+  ```
 
 ---
 
-## 2. Run on Your Home Network (+ Tailscale for Away-From-Home Use)
+## Part 2 — Building the Galaxy Watch APK
 
-1. **(Optional, recommended for using Watch while out shopping):** Install **Tailscale** on your Home PC (`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`) and the official **Tailscale** app on your Samsung phone (signed into the same account).
-2. **If running inside WSL2 on Windows and using Home Wi-Fi:** Forward port `8765` in Windows PowerShell (Admin), or set `networkingMode=mirrored` in `%UserProfile%\.wslconfig`. *(Tailscale inside WSL2 needs no Windows port-forwarding.)*
-3. **Start the host bridge daemon (Terminal 1):**
-   ```bash
-   export CLAUDE_WATCH_PIPER_VOICE="$HOME/.claude-watch/voices/en_US-lessac-medium.onnx"
-   .venv/bin/python3 -m claude_watch.daemon \
-     --bind-host 0.0.0.0 --port 8765 \
-     --tls-san <YOUR_HOME_LAN_IP> --tls-san <YOUR_TAILSCALE_IP> \
-     --preload-speech
-   ```
-   *(Optional: add `--whisper-model small.en` on fast AMD/Intel CPUs for higher technical-jargon accuracy, or keep the default auto `base.en` for fastest CPU latency.)*
-4. **Launch Chat mode and/or Code mode (Terminal 2):**
-   ```bash
-   # Everyday voice Q&A (zero tools, fast --effort low):
-   ./host/scripts/launch_chat.sh
-
-   # Remote-controlled coding in an isolated git worktree:
-   ./host/scripts/launch_code.sh /path/to/your/git/repo
-   ```
-5. **Pair your Galaxy Watch (Terminal 3, one-time only):**
-   ```bash
-   .venv/bin/python3 host/scripts/pair_watch.py \
-     --lan-ip <YOUR_HOME_LAN_IP> \
-     --tailscale-ip <YOUR_TAILSCALE_IP>
-   ```
-   On your Watch → open **Claude Watch** → enter `<YOUR_HOME_LAN_IP>:8765` + the **6-digit Pair Code** (+ optional Tailscale IP) → verify the **6-digit SAS** and **80-bit TLS/Host fingerprints** match both screens → type **`y`** in Terminal 3 and tap **Confirm** on your Watch.
-
----
-
-## 3. Simulate Locally Without a Watch
-
-1. Terminal 1:
-   ```bash
-   CLAUDE_WATCH_HOME=~/.claude-watch-sim CLAUDE_WATCH_RUN_DIR=~/.claude-watch-sim-run \
-     .venv/bin/python3 -m claude_watch.daemon --bind-host 127.0.0.1 --port 8765 --mock-speech
-   ```
-2. Terminal 2:
-   ```bash
-   CLAUDE_WATCH_HOME=~/.claude-watch-sim CLAUDE_WATCH_RUN_DIR=~/.claude-watch-sim-run \
-     ./host/scripts/launch_chat.sh
-   ```
-3. Terminal 3:
-   ```bash
-   .venv/bin/python3 host/scripts/watch_simulator.py --auto-pair
-   ```
-
----
-
-## 4. Rebuilding & Sideloading the Standalone Watch APK
-
-Requires JDK 21, Gradle 8.11+, and Android SDK 35 (`ANDROID_HOME`):
+### Option A: Clean Build (No Secrets Embedded)
 ```bash
 ./android/build_apks.sh
-# Outputs: android/wear/build/outputs/apk/debug/wear-debug.apk
+# Runs :shared:test (crypto/E2EE/protocol tests) and builds:
+# android/wear/build/outputs/apk/debug/wear-debug.apk
 ```
 
-Sideload directly when Watch & PC share Wi-Fi (enable Developer Options → Wireless Debugging on Watch, then disable immediately after installing):
-```bash
-adb pair <WATCH_IP>:<PAIR_PORT>
-adb connect <WATCH_IP>:<DEBUG_PORT>
-adb -s <WATCH_IP>:<DEBUG_PORT> install -r android/wear/build/outputs/apk/debug/wear-debug.apk
+### Option B: Pre-Filled Build for Your Own Watch (Zero Typing on First Pair)
+Before running `./android/build_apks.sh`, create the **gitignored** file `android/wear/local_pair.properties` using values from `~/.claude-watch/relay.json`:
+
+```properties
+relay_url=wss://<your-worker>.workers.dev/r/<your-room-id>
+relay_gate_key=<your-gate-secret>
 ```
 
-Interactive 60 fps browser preview of the animated Watch logo: open `preview/logo_motion_preview.html`.
+> **Security:** Never commit `local_pair.properties` and never upload a pre-filled APK to a public site or public GitHub repo. Once your Watch is paired, future **clean** (zero-secret) builds installed with `adb install -r` automatically keep your saved Relay URL, gate key, and pairing keys.
 
 ---
 
-## 5. Optional Security Floor & Emergency Kill Switch
+## Part 3 — Convenient ADB Installation on Galaxy Watch (Over Wi-Fi)
 
-- **Optional machine-wide secret floor:** Watch hooks are already scoped per-session via `--settings` inside `launch_code.sh`/`launch_chat.sh` (leaving normal non-watch Claude sessions untouched). You may optionally install `host/scripts/managed-settings.example.json` to `/etc/claude-code/managed-settings.json` (`root:root 644`) for an extra machine-wide deny floor on `~/.claude-watch/**` and `~/.ssh/**`.
-- **Emergency revoke (lost watch):**
+No USB cable needed — Samsung Galaxy Watch uses ADB over Wi-Fi.
+
+### 1. Install `adb` Once on Your Computer
+- **Windows:** Download Google's official [Platform Tools for Windows](https://dl.google.com/android/repository/platform-tools-latest-windows.zip), unzip it (e.g. `C:\platform-tools`), and open PowerShell inside that folder (use `.\adb` — or add `C:\platform-tools` to your Windows System `Path` so `adb` works from any terminal).
+- **macOS:** `brew install android-platform-tools`
+- **Ubuntu / Debian / WSL2:** `sudo apt install android-tools-adb` *(Note: on WSL2, running Windows `adb.exe` directly is usually easiest because Windows sits directly on your Wi-Fi LAN.)*
+
+### 2. Enable Wireless Debugging on Your Galaxy Watch (One-Time)
+1. Ensure your Galaxy Watch and computer are on the **same Wi-Fi network** (on the Watch: **Settings → Connections → Wi-Fi** → connect to Wi-Fi; temporarily turn Bluetooth off if the Watch stays on phone proxy).
+2. On the Watch: **Settings → About watch → Software information** → tap **Software version** 7 times until *"Developer mode turned on"* appears.
+3. Back in **Settings → Developer options**:
+   - Turn ON **ADB debugging**.
+   - Tap **Wireless debugging** → turn it ON.
+
+### 3. Pair & Connect ADB (One-Time Pairing per Computer)
+1. On the Watch inside **Wireless debugging**, tap **Pair new device** — note the **IP:PairPort** and **6-digit Wi-Fi pairing code**.
+2. On your computer:
+   ```bash
+   adb pair <WATCH_IP>:<PAIR_PORT>
+   # Enter the 6-digit Wi-Fi pairing code when prompted
+   ```
+3. Go back one screen to **Wireless debugging** — note the main **IP address & port** (this port is different from the pairing port!). Connect to it:
+   ```bash
+   adb connect <WATCH_IP>:<CONNECT_PORT>
+   adb devices   # should show <WATCH_IP>:<CONNECT_PORT>  device
+   ```
+
+### 4. Install or Upgrade Claude Watch (Preserves Pairing!)
+Always use **`-r`** when upgrading so your Watch keeps its paired keys, Relay URL, and gate key:
+
+```bash
+adb install -r wear-debug.apk
+```
+
+*(Tip: Turn **Wireless debugging** back OFF on the Watch when finished installing to save battery.)*
+
+---
+
+## Part 4 — Pairing Your Galaxy Watch with the Server PC
+
+1. On your **Server PC**, start a 5-minute pairing window:
+   ```bash
+   cd <PATH_TO_REPO>
+   .venv/bin/python3 host/scripts/pair_watch.py --ttl 300
+   ```
+   It prints your **Relay WSS URL**, **Relay Gate Key**, **6-Digit Pair Code**, and **80-bit Host Fingerprint**.
+
+2. On your **Galaxy Watch**, open **Claude Watch** (make sure your Watch has a screen lock PIN/pattern enabled — required for hardware TEE signing).
+
+3. **Zero-Typing Shortcut via ADB (if Relay URL & Gate Key aren't pre-filled):**
+   Tap each input box on the Watch so the cursor is inside it, then paste from your computer's terminal:
+   ```bash
+   adb shell input text "wss://<your-worker>.workers.dev/r/<your-room-id>"
+   adb shell input text "<your-gate-secret>"
+   adb shell input text "<6-DIGIT-PAIR-CODE>"
+   ```
+   *(Alternatively, tap the phone keyboard icon on the Watch keyboard and copy-paste from your paired Galaxy phone!)*
+
+4. Tap **Connect & Verify** on the Watch.
+5. Verify the **6-digit SAS code** (e.g. `203-478`) and **80-bit Host fingerprint** match both screens → type **`y`** on the PC and tap **Confirm** on the Watch.
+
+You only need to do this **once**. From then on, Claude Watch reconnects automatically over Home LAN or Cloudflare Relay whenever you open it.
+
+---
+
+## Part 5 — Watch Face Complication & Daily Use
+
+### Add 1-Tap Watch Face Shortcut
+1. Long-press your Galaxy Watch face → **Customize** → swipe to **Complications**.
+2. Tap any supported slot (`SHORT_TEXT`, `LONG_TEXT`, `ICON`, or `SMALL_IMAGE`) → choose **Claude Watch**.
+3. Tap **Save** — you'll see the Claude starburst icon + live status (`Ready`, `Live`, `Speak`, `Appr!`), and one tap opens the app.
+
+### Everyday Controls on the Wrist
+- **Top Session Pill:** Shows connection status dot (`●` green = connected) + active session (`Chat` or project name) — tap to switch between live PC sessions, start **+ New Chat**, or resume recent history.
+- **Center Emblem (Orb):**
+  - Tap once to speak (Push-to-Talk); tap again to send immediately.
+  - Tap while Claude is speaking for `<20 ms` instant barge-in.
+- **Response Text Card:** Streams Claude's reply live on the home screen — tap to open the full **Response Reader** (scroll with rotating bezel or finger, with **Replay** and **Reply** buttons).
+- **Bottom Dock:**
+  - **Live:** Hands-free continuous conversation mode (auto-sends on speech pause, waits for echo decay, silent haptic cue, then re-listens automatically).
+  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (`v1.0.0 (#10)`).
+
+---
+
+## Part 6 — Troubleshooting & Emergency Controls
+
+- **Watch shows `Offline` after switching networks (e.g. work → home):** Open **Settings** (`⚙`) on the Watch and tap the top link chip (**Tap to reconnect**), which cancels any stale socket and immediately fails over to the Cloudflare Relay.
+- **Check server daemon health on PC:**
+  ```bash
+  systemctl --user status claude-watch.service
+  journalctl --user -u claude-watch.service -n 30 --no-pager
+  tail -n 20 ~/.claude-watch/audit.jsonl
+  ```
+- **Sitting at your desk (temporarily bypass wrist approvals):**
+  ```bash
+  touch ~/.claude-watch-run/at_desk    # prompts go straight to your PC terminal
+  rm ~/.claude-watch-run/at_desk       # re-enable wrist approvals when walking away
+  ```
+- **Lost Watch emergency kill switch:**
   ```bash
   .venv/bin/python3 host/scripts/revoke_watch.py
   ```
-  If your phone was also lost, revoke sessions at `https://claude.ai/settings` and remove the device from Tailscale.
+  Then rotate your Relay secret (`cd relay && npx wrangler secret put RELAY_GATE_SECRET --config wrangler.local.toml`) and revoke remote sessions at https://claude.ai/settings if your phone was lost too.

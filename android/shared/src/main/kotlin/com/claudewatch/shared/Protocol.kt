@@ -26,6 +26,26 @@ data class HostSignedEnvelope(
 )
 
 @Serializable
+data class LiveSessionInfo(
+    @SerialName("session_id") val sessionId: String,
+    val mode: String, // "code" | "chat"
+    val title: String,
+    val project: String = "",
+    val state: String = "idle",
+    @SerialName("is_bg") val isBg: Boolean = false,
+)
+
+@Serializable
+data class HistorySessionInfo(
+    @SerialName("claude_session_id") val claudeSessionId: String,
+    val mode: String, // "code" | "chat"
+    val title: String,
+    val project: String = "",
+    @SerialName("age_label") val ageLabel: String = "",
+    @SerialName("is_open_elsewhere") val isOpenElsewhere: Boolean = false,
+)
+
+@Serializable
 data class ApprovalCardModel(
     @SerialName("session_id") val sessionId: String,
     @SerialName("request_id") val requestId: String,
@@ -41,6 +61,7 @@ data class ApprovalCardModel(
     @SerialName("expires_at") val expiresAt: Long,
     @SerialName("tap_guard_ms") val tapGuardMs: Long = 1500,
     @SerialName("allow_permitted") val allowPermitted: Boolean = false,
+    @SerialName("supports_desk_escape") val supportsDeskEscape: Boolean = false,
     @SerialName("remote_url") val remoteUrl: String = "https://claude.ai/code",
 )
 
@@ -87,10 +108,19 @@ object ProtocolCrypto {
 
     private fun validatePipeField(name: String, value: String) {
         require(!value.contains('|')) { "Pipe delimiter prohibited in $name" }
-        for (ch in value) {
-            require(ch.code >= 0x20 && !Character.isSurrogate(ch)) {
-                "Control/surrogate character prohibited in $name"
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            require(ch.code >= 0x20) { "Control character prohibited in $name" }
+            if (Character.isHighSurrogate(ch)) {
+                require(i + 1 < value.length && Character.isLowSurrogate(value[i + 1])) {
+                    "Unpaired high surrogate prohibited in $name"
+                }
+                i += 2
+                continue
             }
+            require(!Character.isLowSurrogate(ch)) { "Unpaired low surrogate prohibited in $name" }
+            i++
         }
     }
 
@@ -103,7 +133,7 @@ object ProtocolCrypto {
         expiresAt: Long,
         decision: String,
     ): ByteArray {
-        require(decision == "allow" || decision == "deny")
+        require(decision == "allow" || decision == "deny" || decision == "ask" || decision == "hold")
         validatePipeField("sessionId", sessionId)
         validatePipeField("requestId", requestId)
         validatePipeField("toolName", toolName)
@@ -130,6 +160,38 @@ object ProtocolCrypto {
             "claude-watch-v1|ptt|$sessionId|$turnId|$monotonicSeq|" +
                 "$mode|$opusAudioSha256|$timestampSec"
             ).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun textTurnSigningBytes(
+        sessionId: String,
+        turnId: String,
+        monotonicSeq: Long,
+        mode: String,
+        textSha256: String,
+        timestampSec: Long,
+    ): ByteArray {
+        require(mode == "code" || mode == "chat")
+        validatePipeField("sessionId", sessionId)
+        validatePipeField("turnId", turnId)
+        validatePipeField("textSha256", textSha256)
+        return (
+            "claude-watch-v2|text|$sessionId|$turnId|$monotonicSeq|" +
+                "$mode|$textSha256|$timestampSec"
+            ).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun sessionActionSigningBytes(
+        action: String,
+        targetId: String,
+        mode: String,
+        monotonicSeq: Long,
+        timestampSec: Long,
+    ): ByteArray {
+        require(action == "select" || action == "resume" || action == "new_chat")
+        require(mode == "code" || mode == "chat" || mode.isEmpty())
+        validatePipeField("targetId", targetId)
+        return "claude-watch-v2|session|$action|$targetId|$mode|$monotonicSeq|$timestampSec"
+            .toByteArray(StandardCharsets.UTF_8)
     }
 
     fun wsAuthSigningBytes(authNonceB64: String, watchId: String, timestampSec: Long): ByteArray {
@@ -196,6 +258,7 @@ object ProtocolCrypto {
         if (lastBootId != null) {
             val bootId = env.body["host_boot_id"]?.jsonPrimitive?.contentOrNull ?: return null
             val hSeq = env.body["host_seq"]?.jsonPrimitive?.longOrNull ?: return null
+            if (bootId.isBlank() || hSeq <= 0L) return null
             if (bootId == lastBootId && hSeq <= lastHostSeq) return null
         }
         env.body

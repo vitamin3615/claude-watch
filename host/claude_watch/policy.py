@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -30,6 +31,19 @@ class Tier(str, Enum):
 
 
 TIER_0_TOOLS = frozenset({"Read", "Glob", "Grep", "LS"})
+TIER_0_NONFILE_TOOLS = frozenset({
+    "WebSearch",
+    "ToolSearch",
+    "TaskList",
+    "TaskGet",
+    "TodoRead",
+    "TodoWrite",
+    "TaskCreate",
+    "TaskUpdate",
+    "ListMcpResourcesTool",
+    "ListMcpResources",
+    "CronList",
+})
 TIER_1_CANDIDATE_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
 ALWAYS_ALLOW_INTERNAL_TOOLS = frozenset({"mcp__watch-channel__reply"})
 
@@ -151,7 +165,8 @@ TIER_1_EXCLUDED_BASENAME_GLOBS = (
 ROOT_CONFIG_EXTENSIONS = frozenset({".json", ".yaml", ".yml", ".toml", ".xml"})
 MAX_WRITE_EXISTING_SCAN_BYTES = 2 * 1024 * 1024
 
-STDLIB_PY_BASENAMES = frozenset(f"{m.casefold()}.py" for m in sys.stdlib_module_names)
+STDLIB_PY_MODULE_NAMES = frozenset(m.casefold() for m in sys.stdlib_module_names)
+STDLIB_PY_BASENAMES = frozenset(f"{m}.py" for m in STDLIB_PY_MODULE_NAMES)
 MAX_WATCH_RELPATH_CHARS = 64
 
 
@@ -208,8 +223,19 @@ def _is_secret_path(rel_posix: str) -> bool:
 
 def _is_secret_query_token(text: str) -> bool:
     low = text.casefold().replace("\\", "/")
-    for tok in (".env", ".ssh", ".aws", ".gnupg", ".claude", ".git/config", "id_rsa", "id_ed25519", ".pem", ".key", "secret", "credential", ".netrc", ".npmrc", ".pypirc"):
+    if low.startswith(("/", "~")) or ".." in PurePosixPath(low).parts:
+        return True
+    for tok in (
+        ".env", ".en*", ".ssh", ".aws", ".gnupg", ".claude", ".claude-watch",
+        ".git", "id_rsa", "id_ed25519", "id_ecdsa", ".pem", ".key",
+        ".p12", ".pfx", ".jks", ".keystore", "secret", "credential",
+        ".netrc", ".npmrc", ".pypirc",
+    ):
         if tok in low:
+            return True
+    # Catch dotfile wildcards like ".*", ".e*", "**/.??*"
+    for seg in PurePosixPath(low).parts:
+        if seg.startswith(".") and seg not in (".", "..") and any(ch in seg for ch in "*?["):
             return True
     return False
 
@@ -235,6 +261,9 @@ def _is_tier1_allowed_path(rel_posix: str) -> tuple[bool, str]:
         return False, "excluded_exec_or_config_file"
     if cf_base in STDLIB_PY_BASENAMES:
         return False, "python_stdlib_shadow_excluded"
+    if cf_base.endswith(".py") and len(parts) >= 2:
+        if parts[0].casefold() in STDLIB_PY_MODULE_NAMES or parts[-2].casefold() in STDLIB_PY_MODULE_NAMES:
+            return False, "python_stdlib_package_shadow_excluded"
 
     ext = PurePosixPath(cf_base).suffix
     if ext not in TIER_1_ALLOWED_EXTENSIONS:
@@ -245,14 +274,25 @@ def _is_tier1_allowed_path(rel_posix: str) -> tuple[bool, str]:
 
 
 def _has_symlink_component(path: Path, stop_at: Path) -> bool:
-    """Return True if `path` or any component down to `stop_at` is a symlink."""
-    cur = path
-    while True:
-        if os.path.islink(cur):
+    """Return True if any component INSIDE `stop_at` (ignoring symlinked ancestors above `stop_at`) is a symlink."""
+    try:
+        # Resolve relative to the logical worktree prefix if candidate is under it, else check down to stop_at
+        if os.path.islink(path):
             return True
-        if cur == stop_at or cur.parent == cur:
-            break
-        cur = cur.parent
+        cur = path
+        while True:
+            if os.path.islink(cur):
+                return True
+            try:
+                if cur == stop_at or (".." not in cur.parts and Path(os.path.realpath(cur)) == stop_at):
+                    break
+            except OSError:
+                pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    except OSError:
+        return True
     return False
 
 
@@ -272,6 +312,8 @@ def resolve_confined_path(
     root_real = Path(os.path.realpath(worktree_root))
     base_dir = root_real
     if hook_cwd is not None:
+        if reject_symlinks and not Path(raw_path).is_absolute() and _has_symlink_component(hook_cwd, root_real):
+            raise ValueError(f"Symlink hook_cwd rejected for Tier 1: {hook_cwd}")
         cwd_real = Path(os.path.realpath(hook_cwd))
         try:
             cwd_real.relative_to(root_real)
@@ -294,6 +336,8 @@ def resolve_confined_path(
         if not os.path.exists(resolved):
             raise ValueError("Broken symlink target")
         st = os.lstat(resolved)
+        if reject_hardlinks and not stat.S_ISREG(st.st_mode):
+            raise ValueError("Non-regular file rejected for Tier 1")
         if reject_hardlinks and st.st_nlink > 1:
             raise ValueError(f"Hard-linked file rejected for Tier 1 (nlink={st.st_nlink})")
         return resolved, _normalize_rel_posix(rel), (st.st_dev, st.st_ino)
@@ -393,11 +437,32 @@ def evaluate_tool_call(
             canonical_args_sha256="0" * 64,
         )
 
+    if tool_input.get("_oversized") is True:
+        return PolicyDecision(
+            tier=Tier.TIER_2,
+            tool_name=tool_name,
+            reason="oversized_tool_input",
+            canonical_args_sha256="0" * 64,
+        )
+
     if tool_name in ALWAYS_ALLOW_INTERNAL_TOOLS:
         return PolicyDecision(
             tier=Tier.TIER_0,
             tool_name=tool_name,
             reason="internal_watch_reply",
+            canonical_args_sha256=args_hash,
+        )
+
+    if tool_name in TIER_0_NONFILE_TOOLS:
+        reason = (
+            "safe_web_search"
+            if tool_name == "WebSearch"
+            else ("safe_tool_search" if tool_name == "ToolSearch" else "safe_builtin_nonfile")
+        )
+        return PolicyDecision(
+            tier=Tier.TIER_0,
+            tool_name=tool_name,
+            reason=reason,
             canonical_args_sha256=args_hash,
         )
 
@@ -422,9 +487,19 @@ def evaluate_tool_call(
                 if isinstance(val, str) and _is_secret_query_token(val):
                     return PolicyDecision(Tier.TIER_2, tool_name, "secret_query_pattern_blocked", args_hash)
 
-        raw_path = tool_input.get("file_path") or tool_input.get("path") or "."
-        if not isinstance(raw_path, str):
-            return PolicyDecision(Tier.TIER_2, tool_name, "non_string_path", args_hash)
+        # Strict per-tool path keys (defeats decoy file_path on Grep/Glob/LS!)
+        if tool_name == "Read":
+            if "path" in tool_input and tool_input.get("path") not in (None, "", tool_input.get("file_path")):
+                return PolicyDecision(Tier.TIER_2, tool_name, "conflicting_path_key", args_hash)
+            raw_path = tool_input.get("file_path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return PolicyDecision(Tier.TIER_2, tool_name, "missing_file_path", args_hash)
+        else:
+            if "file_path" in tool_input and tool_input.get("file_path") not in (None, "", tool_input.get("path")):
+                return PolicyDecision(Tier.TIER_2, tool_name, "conflicting_file_path_key", args_hash)
+            raw_path = tool_input.get("path") or "."
+            if not isinstance(raw_path, str):
+                return PolicyDecision(Tier.TIER_2, tool_name, "non_string_path", args_hash)
         try:
             resolved, rel_posix, inode = resolve_confined_path(
                 raw_path,

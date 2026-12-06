@@ -20,9 +20,20 @@ android/*/build/
 *.keystore
 *.jks
 
+# Compiled native helpers & Cloudflare Worker deps
+host/scripts/cw_md_hook
+relay/node_modules/
+relay/.wrangler/
+relay/wrangler.local.toml
+relay/package-lock.json
+
 # Runtime secrets, keys, databases, sockets & logs (NEVER commit!)
 *.pem
 *.key
+relay.json
+android/wear/local_pair.properties
+google-services.json
+*firebase*adminsdk*.json
 state.db
 state.db-wal
 state.db-shm

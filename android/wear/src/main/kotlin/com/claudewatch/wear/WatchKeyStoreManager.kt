@@ -52,9 +52,19 @@ class WatchKeyStoreManager(context: Context) {
         get() = prefs.getString(KEY_LAN_URL, "") ?: ""
         set(v) { prefs.edit().putString(KEY_LAN_URL, v.trim()).commit() }
 
-    var tailscaleUrl: String
-        get() = prefs.getString(KEY_TS_URL, "") ?: ""
-        set(v) { prefs.edit().putString(KEY_TS_URL, v.trim()).commit() }
+    var relayUrl: String
+        get() = prefs.getString(KEY_RELAY_URL, "") ?: ""
+        set(v) { prefs.edit().putString(KEY_RELAY_URL, v.trim()).commit() }
+
+    var relayGateSecret: String
+        get() = prefs.getString(KEY_RELAY_GATE_SECRET, "") ?: ""
+        set(v) { prefs.edit().putString(KEY_RELAY_GATE_SECRET, v.trim()).commit() }
+
+    fun relayRoomId(): String {
+        val u = relayUrl.trim().trimEnd('/')
+        val idx = u.indexOf("/r/")
+        return if (idx >= 0) u.substring(idx + 3) else ""
+    }
 
     var pinnedTlsSha256: String
         get() = prefs.getString(KEY_TLS_SHA, "") ?: ""
@@ -64,8 +74,19 @@ class WatchKeyStoreManager(context: Context) {
         get() = prefs.getString(KEY_HOST_PUB, null)
         set(v) { prefs.edit().putString(KEY_HOST_PUB, v).commit() }
 
+    fun hasValidRelay(): Boolean = relayUrl.startsWith("wss://", ignoreCase = true) && relayRoomId().length >= 8 && relayGateSecret.isNotBlank()
+
+    fun hasValidLan(): Boolean = lanUrl.startsWith("wss://", ignoreCase = true) && pinnedTlsSha256.length == 64
+
+    fun hasActiveSigningKey(): Boolean = runCatching {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        ks.containsAlias(activeKeyAlias)
+    }.getOrDefault(false)
+
     fun isPaired(): Boolean =
-        !pinnedHostPubSpkiB64.isNullOrBlank() && pinnedTlsSha256.length == 64 && (lanUrl.isNotBlank() || tailscaleUrl.isNotBlank())
+        !pinnedHostPubSpkiB64.isNullOrBlank() &&
+            (hasValidRelay() || hasValidLan()) &&
+            hasActiveSigningKey()
 
     fun isWristLockSecure(): Boolean = keyguard.isDeviceSecure
 
@@ -82,7 +103,7 @@ class WatchKeyStoreManager(context: Context) {
     /**
      * Generate a new hardware-backed ECDSA P-256 keypair in a staging alias (never destroys active key until confirmed).
      */
-    fun generateStagingPairingKey(challengeNonceBytes: ByteArray): Pair<String, String> {
+    fun generateStagingPairingKey(challengeNonceBytes: ByteArray): Pair<String, String> = synchronized(LOCK) {
         check(isWristLockSecure()) { "Enable a Galaxy Watch PIN/pattern screen lock first." }
         check(isUnlocked()) { "Unlock your Galaxy Watch on your wrist first." }
         require(challengeNonceBytes.size in 16..128) { "Invalid pairing challenge length." }
@@ -122,7 +143,7 @@ class WatchKeyStoreManager(context: Context) {
         }
 
         val pubB64 = Base64.getEncoder().encodeToString(kp.public.encoded)
-        return alias to pubB64
+        alias to pubB64
     }
 
     fun signWithAliasB64(alias: String, payload: ByteArray): String {
@@ -138,10 +159,17 @@ class WatchKeyStoreManager(context: Context) {
 
     fun signPayloadB64(payload: ByteArray): String = signWithAliasB64(activeKeyAlias, payload)
 
+    fun activeWatchPubSpkiB64(): String {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val cert = ks.getCertificate(activeKeyAlias) ?: error("Active watch certificate missing.")
+        return Base64.getEncoder().encodeToString(cert.publicKey.encoded)
+    }
+
     fun commitPairing(
         newAlias: String,
         newLanUrl: String,
-        newTailscaleUrl: String,
+        newRelayUrl: String,
+        newRelayGateSecret: String,
         newTlsSha256: String,
         newHostPubSpkiB64: String,
     ) = synchronized(LOCK) {
@@ -149,7 +177,8 @@ class WatchKeyStoreManager(context: Context) {
         prefs.edit()
             .putString(KEY_ACTIVE_ALIAS, newAlias)
             .putString(KEY_LAN_URL, newLanUrl.trim())
-            .putString(KEY_TS_URL, newTailscaleUrl.trim())
+            .putString(KEY_RELAY_URL, newRelayUrl.trim())
+            .putString(KEY_RELAY_GATE_SECRET, newRelayGateSecret.trim())
             .putString(KEY_TLS_SHA, newTlsSha256.lowercase().trim())
             .putString(KEY_HOST_PUB, newHostPubSpkiB64)
             .putLong(KEY_MONOTONIC_SEQ, 0L)
@@ -161,6 +190,15 @@ class WatchKeyStoreManager(context: Context) {
                 val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
                 if (ks.containsAlias(oldAlias)) ks.deleteEntry(oldAlias)
             }
+        }
+    }
+
+    fun updateAdvertisedLan(newLanUrl: String, newLanTlsSha256: String) = synchronized(LOCK) {
+        if (newLanUrl.startsWith("wss://", ignoreCase = true) && newLanTlsSha256.length == 64) {
+            prefs.edit()
+                .putString(KEY_LAN_URL, newLanUrl.trim())
+                .putString(KEY_TLS_SHA, newLanTlsSha256.lowercase().trim())
+                .commit()
         }
     }
 
@@ -195,7 +233,8 @@ class WatchKeyStoreManager(context: Context) {
         private const val KEY_ACTIVE_ALIAS = "active_alias"
         private const val KEY_WATCH_ID = "watch_id"
         private const val KEY_LAN_URL = "lan_url"
-        private const val KEY_TS_URL = "ts_url"
+        private const val KEY_RELAY_URL = "relay_url"
+        private const val KEY_RELAY_GATE_SECRET = "relay_gate_secret"
         private const val KEY_TLS_SHA = "pinned_tls_sha256"
         private const val KEY_HOST_PUB = "pinned_host_pub_spki_b64"
         private const val KEY_MONOTONIC_SEQ = "monotonic_seq"

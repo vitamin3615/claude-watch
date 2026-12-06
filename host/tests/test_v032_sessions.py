@@ -1,0 +1,141 @@
+"""Tests for v0.3.2 features: WebSearch Tier 0, session history redaction/trust, and session_action signing."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from claude_watch.crypto import build_session_action_signing_bytes
+from claude_watch.policy import Tier, evaluate_tool_call
+from claude_watch.sessions import list_recent_conversations
+
+
+def test_web_search_is_tier0_and_bash_remains_tier2(tmp_path: Path) -> None:
+    d_ws = evaluate_tool_call(tool_name="WebSearch", tool_input={"query": "weather today"}, worktree_root=tmp_path)
+    assert d_ws.tier == Tier.TIER_0
+    assert d_ws.reason == "safe_web_search"
+
+    d_ts = evaluate_tool_call(tool_name="ToolSearch", tool_input={"query": "select:WebSearch"}, worktree_root=tmp_path)
+    assert d_ts.tier == Tier.TIER_0
+    assert d_ts.reason == "safe_tool_search"
+
+    d_wf = evaluate_tool_call(tool_name="WebFetch", tool_input={"url": "https://example.com"}, worktree_root=tmp_path)
+    assert d_wf.tier == Tier.TIER_2
+
+    d_bash = evaluate_tool_call(tool_name="Bash", tool_input={"command": "pytest"}, worktree_root=tmp_path)
+    assert d_bash.tier == Tier.TIER_2
+
+
+def test_session_action_signing_bytes_matches_kotlin_vector() -> None:
+    raw = build_session_action_signing_bytes(
+        action="resume",
+        target_id="0980b192-b0fa-41ac-8140-8e488dd20073",
+        mode="chat",
+        monotonic_seq=7,
+        timestamp=1796574400,
+    )
+    assert raw == b"claude-watch-v2|session|resume|0980b192-b0fa-41ac-8140-8e488dd20073|chat|7|1796574400"
+
+
+def test_list_recent_conversations_enforces_trust_and_redacts_secrets(tmp_path: Path) -> None:
+    chat_dir = tmp_path / "chat-empty"
+    trusted_repo = tmp_path / "DailyUse"
+    untrusted_repo = tmp_path / "UntrustedDir"
+    for d in (chat_dir, trusted_repo, untrusted_repo):
+        d.mkdir()
+
+    proot = tmp_path / "projects"
+    p_chat = proot / "-chat"
+    p_trusted = proot / "-trusted"
+    p_untrusted = proot / "-untrusted"
+    for d in (p_chat, p_trusted, p_untrusted):
+        d.mkdir(parents=True)
+
+    def write_jsonl(folder: Path, sid: str, cwd: Path, title: str) -> None:
+        lines = [
+            json.dumps({"type": "user", "cwd": str(cwd), "message": {"role": "user", "content": "hi" + ("x" * 1200)}}),
+            json.dumps({"type": "assistant", "cwd": str(cwd), "message": {"role": "assistant", "content": "hello"}}),
+            json.dumps({"type": "ai-title", "aiTitle": title, "sessionId": sid}),
+        ]
+        (folder / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    sid_chat = "11111111-1111-4111-8111-111111111111"
+    sid_trusted = "22222222-2222-4222-8222-222222222222"
+    sid_untrusted = "33333333-3333-4333-8333-333333333333"
+    write_jsonl(p_chat, sid_chat, chat_dir, "Weather lookup")
+    dummy_tok = "sk-" + "ant-api03-secretvalue1234567890"
+    write_jsonl(p_trusted, sid_trusted, trusted_repo, f"Fix {dummy_tok} bug")
+    write_jsonl(p_untrusted, sid_untrusted, untrusted_repo, "Untrusted secret repo")
+
+    items = list_recent_conversations(
+        limit=10,
+        chat_dir=chat_dir,
+        projects_root=proot,
+        trusted_paths={str(trusted_repo.resolve())},
+        agents=[{"sessionId": sid_trusted, "status": "idle"}],
+    )
+    by_id = {e.claude_session_id: e for e in items}
+    assert sid_chat in by_id
+    assert by_id[sid_chat].mode == "chat"
+    assert sid_trusted in by_id
+    assert by_id[sid_trusted].mode == "code"
+    assert by_id[sid_trusted].is_open_elsewhere is True
+    assert "sk-ant" not in by_id[sid_trusted].title
+    assert sid_untrusted not in by_id
+
+
+def test_list_recent_conversations_dedupes_forks_and_excludes_live(tmp_path: Path) -> None:
+    chat_dir = tmp_path / "chat-empty"
+    trusted_repo = tmp_path / "DailyUse"
+    chat_dir.mkdir()
+    trusted_repo.mkdir()
+    proot = tmp_path / "projects"
+    p_trusted = proot / "-trusted"
+    p_chat = proot / "-chat"
+    p_trusted.mkdir(parents=True)
+    p_chat.mkdir(parents=True)
+
+    def write_jsonl(folder: Path, sid: str, cwd: Path, title: str | None) -> Path:
+        lines = [
+            json.dumps({"type": "user", "cwd": str(cwd), "message": {"role": "user", "content": "q" * 18_000}}),
+            json.dumps({"type": "assistant", "cwd": str(cwd), "message": {"role": "assistant", "content": "a"}}),
+        ]
+        if title is not None:
+            lines.append(json.dumps({"type": "ai-title", "aiTitle": title, "sessionId": sid}))
+        p = folder / f"{sid}.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    sid_a = "aaaaaaaa-1111-4111-8111-111111111111"
+    sid_b = "bbbbbbbb-1111-4111-8111-111111111111"
+    sid_c = "cccccccc-1111-4111-8111-111111111111"
+    sid_u1 = "dddddddd-1111-4111-8111-111111111111"
+    sid_u2 = "eeeeeeee-1111-4111-8111-111111111111"
+    write_jsonl(p_trusted, sid_a, trusted_repo, "Plasma VLDL figures")
+    write_jsonl(p_trusted, sid_b, trusted_repo, "Plasma VLDL figures")
+    write_jsonl(p_trusted, sid_c, trusted_repo, "Live session")
+    write_jsonl(p_chat, sid_u1, chat_dir, None)
+    write_jsonl(p_chat, sid_u2, chat_dir, None)
+
+    deduped = list_recent_conversations(
+        limit=10,
+        chat_dir=chat_dir,
+        projects_root=proot,
+        trusted_paths={str(trusted_repo.resolve())},
+        agents=[],
+        exclude_claude_sids={sid_c},
+        dedupe=True,
+    )
+    titles = [e.title for e in deduped]
+    assert titles.count("Plasma VLDL figures") == 1
+    assert all(e.claude_session_id != sid_c for e in deduped)
+    assert len([e for e in deduped if e.mode == "chat"]) == 1
+
+    raw = list_recent_conversations(
+        limit=10,
+        chat_dir=chat_dir,
+        projects_root=proot,
+        trusted_paths={str(trusted_repo.resolve())},
+        agents=[],
+        dedupe=False,
+    )
+    assert len([e for e in raw if e.title == "Plasma VLDL figures"]) == 2

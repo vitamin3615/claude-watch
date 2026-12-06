@@ -57,8 +57,6 @@ def _format_jcs_float(val: float) -> str:
         raise CanonicalizationError("NaN/Infinity prohibited in RFC 8785 JCS")
     if val == 0.0:
         return "0"
-    if val.is_integer() and abs(val) < 1e21:
-        return str(int(val))
     sign = "-" if val < 0 else ""
     d = decimal.Decimal(repr(abs(val))).normalize()
     digits = "".join(str(x) for x in d.as_tuple().digits)
@@ -186,7 +184,7 @@ def build_decision_signing_bytes(
     expires_at: int,
     decision: str,
 ) -> bytes:
-    if decision not in ("allow", "deny"):
+    if decision not in ("allow", "deny", "ask", "hold"):
         raise ValueError(f"Invalid decision: {decision}")
     for nm, val in (
         ("session_id", session_id),
@@ -223,6 +221,48 @@ def build_ptt_signing_bytes(
         f"claude-watch-v1|ptt|{session_id}|{turn_id}|{monotonic_seq}|"
         f"{mode}|{opus_audio_sha256}|{timestamp}"
     )
+    return msg.encode("utf-8")
+
+
+def build_text_turn_signing_bytes(
+    *,
+    session_id: str,
+    turn_id: str,
+    monotonic_seq: int,
+    mode: str,
+    text_sha256: str,
+    timestamp: int,
+) -> bytes:
+    if mode not in ("code", "chat"):
+        raise ValueError(f"Invalid mode: {mode}")
+    for nm, val in (
+        ("session_id", session_id),
+        ("turn_id", turn_id),
+        ("text_sha256", text_sha256),
+    ):
+        _validate_pipe_field(nm, val)
+    msg = (
+        f"claude-watch-v2|text|{session_id}|{turn_id}|{monotonic_seq}|"
+        f"{mode}|{text_sha256}|{timestamp}"
+    )
+    return msg.encode("utf-8")
+
+
+def build_session_action_signing_bytes(
+    *,
+    action: str,
+    target_id: str,
+    mode: str,
+    monotonic_seq: int,
+    timestamp: int,
+) -> bytes:
+    if action not in ("select", "resume", "new_chat"):
+        raise ValueError(f"Invalid session action: {action}")
+    if mode not in ("code", "chat", ""):
+        raise ValueError(f"Invalid mode: {mode}")
+    for nm, val in (("target_id", target_id),):
+        _validate_pipe_field(nm, val)
+    msg = f"claude-watch-v2|session|{action}|{target_id}|{mode}|{monotonic_seq}|{timestamp}"
     return msg.encode("utf-8")
 
 

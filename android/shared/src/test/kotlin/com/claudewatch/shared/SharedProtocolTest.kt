@@ -122,4 +122,82 @@ class SharedProtocolTest {
             java.util.Locale.setDefault(prev)
         }
     }
+
+    private fun hexToBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+
+    private fun bytesToHex(bytes: ByteArray): String =
+        bytes.joinToString("") { String.format(java.util.Locale.ROOT, "%02x", it) }
+
+    @Test
+    fun x25519MatchesRfc7748AndBitExactPythonE2eeVectors() {
+        // Official RFC 7748 Section 6.1 vectors
+        val alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val bobPriv = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        val alicePub = X25519.publicFromPrivate(alicePriv)
+        val bobPub = X25519.publicFromPrivate(bobPriv)
+        assertEquals("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", bytesToHex(alicePub))
+        assertEquals("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", bytesToHex(bobPub))
+        val shared = X25519.scalarMult(bobPriv, alicePub)
+        assertEquals("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", bytesToHex(shared))
+
+        // Bit-exact Python <-> Kotlin E2eeSession vector check
+        val alicePubB64 = Base64.getEncoder().encodeToString(alicePub)
+        val bobPubB64 = Base64.getEncoder().encodeToString(bobPub)
+        val watchSession = E2eeSession.establish(
+            role = "watch",
+            myEphPriv = bobPriv,
+            myEphPubB64 = bobPubB64,
+            peerEphPubB64 = alicePubB64,
+            pathId = "relay",
+            roomId = "room_alpha_01",
+            hostPubSpkiB64 = "HOST_SPKI_VEC",
+            watchPubSpkiB64 = "WATCH_SPKI_VEC",
+        )
+        // Decrypt frame encrypted in Python host/claude_watch/e2ee.py
+        val pyH2wFrame = Base64.getDecoder().decode(
+            "4gEAAAABAAAAAAAAAAHw2OTHm4R9vqyZby7FggqP2TicK9iL0ahsmXgBKanJKWwUrBlck1kbXEC0eg1g+NrwsUtDGaIrOsZmzw=="
+        )
+        assertEquals("""{"type":"tts_chunk","text":"你好 Claude"}""", watchSession.decryptText(pyH2wFrame))
+
+        // Replay same seq=1 frame must fail!
+        var replayFailed = false
+        try {
+            watchSession.decryptText(pyH2wFrame)
+        } catch (_: Exception) {
+            replayFailed = true
+        }
+        assertTrue(replayFailed)
+
+        // Encrypt in Kotlin and match Python's exact deterministic AES-GCM output!
+        val ktW2hFrame = watchSession.encryptText("""{"type":"ping"}""")
+        assertEquals(
+            "4gEAAAABAAAAAAAAAAGbD7mS9utIAX3B4BhnVhAkcyBTBGQrppWPVqSqWUvk",
+            Base64.getEncoder().encodeToString(ktW2hFrame),
+        )
+
+        // Edge relay HMAC subprotocol matches Python + JS bit-for-bit!
+        val gateToken = E2eeSession.buildRelaySubprotocol(
+            gateSecret = "test-gate-secret-1234",
+            roomId = "room_alpha_01",
+            role = "watch",
+            nowSec = 29900000L * 60L + 10L,
+        )
+        assertEquals(
+            "cw-v2.watch.29900000.553e2290d85ab544b894c8b116c54f627ac86710f70bb0711f530b7d02a0d934",
+            gateToken,
+        )
+
+        val sessBytes = ProtocolCrypto.sessionActionSigningBytes(
+            action = "resume",
+            targetId = "0980b192-b0fa-41ac-8140-8e488dd20073",
+            mode = "chat",
+            monotonicSeq = 7L,
+            timestampSec = 1796574400L,
+        )
+        assertEquals(
+            "claude-watch-v2|session|resume|0980b192-b0fa-41ac-8140-8e488dd20073|chat|7|1796574400",
+            String(sessBytes, java.nio.charset.StandardCharsets.UTF_8),
+        )
+    }
 }

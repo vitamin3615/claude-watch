@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Drop-in `claude` launcher for your PC terminal that inherits ALL your PC settings,
+# plugins, MCP servers, WebSearch, and project permissions while attaching the
+# Galaxy Watch voice channel + Tier 1/Tier 2 wrist approval guardrails!
+#
+# Usage:
+#   cw                     # start in current directory (same as `claude`)
+#   cw --resume <id>       # resume a past conversation in current directory
+#   cw /path/to/project    # start in a specific project directory
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(realpath -e "${BASH_SOURCE[0]}")")"
+HOST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PYTHON_BIN="${CLAUDE_WATCH_PYTHON:-$HOST_DIR/../.venv/bin/python3}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  echo "[cw] Error: install the venv first (.venv/bin/python3 missing)." >&2
+  exit 1
+fi
+
+TARGET_DIR="$(realpath -e "$PWD")"
+EXTRA_ARGS=()
+if [[ $# -gt 0 && -d "$1" ]]; then
+  TARGET_DIR="$(realpath -e "$1")"
+  shift
+fi
+if [[ $# -gt 0 ]]; then
+  EXTRA_ARGS=("$@")
+fi
+
+HOME_REAL="$(realpath -e "$HOME")"
+if [[ "$TARGET_DIR" == "/" || "$TARGET_DIR" == "$HOME_REAL" ]]; then
+  echo "[cw] Error: refusing to launch Code mode directly in / or \$HOME ($TARGET_DIR). cd into a project directory first." >&2
+  exit 1
+fi
+
+# Detect --resume <uuid> in EXTRA_ARGS so the shim can report claude_session_id accurately
+RESUME_SID=""
+for ((i = 0; i < ${#EXTRA_ARGS[@]}; i++)); do
+  if [[ "${EXTRA_ARGS[$i]}" == "--resume" || "${EXTRA_ARGS[$i]}" == "-r" ]]; then
+    if ((i + 1 < ${#EXTRA_ARGS[@]})); then
+      RESUME_SID="${EXTRA_ARGS[$((i + 1))]}"
+    fi
+  fi
+done
+
+REPO_NAME="$(basename "$TARGET_DIR" | tr -cd 'A-Za-z0-9._-')"
+SESSION_NAME="${CLAUDE_WATCH_SESSION_NAME:-watch-${REPO_NAME:-code}}"
+MCP_JSON=""
+SETTINGS_JSON=""
+trap 'rm -f "${MCP_JSON:-}" "${SETTINGS_JSON:-}"' EXIT
+MCP_JSON="$(mktemp /tmp/claude-watch-cw-mcp-XXXXXX.json)"
+SETTINGS_JSON="$(mktemp /tmp/claude-watch-cw-settings-XXXXXX.json)"
+chmod 600 "$MCP_JSON" "$SETTINGS_JSON"
+
+CW_HOME="${CLAUDE_WATCH_HOME:-$HOME/.claude-watch}"
+CW_RUN="${CLAUDE_WATCH_RUN_DIR:-$HOME/.claude-watch-run}"
+
+MD_HELPER="$SCRIPT_DIR/cw_md_hook"
+if [[ ( ! -x "$MD_HELPER" || "$SCRIPT_DIR/cw_md_hook.c" -nt "$MD_HELPER" ) && -f "$SCRIPT_DIR/cw_md_hook.c" ]] && command -v gcc >/dev/null 2>&1; then
+  TMP_BIN="${MD_HELPER}.tmp.$$"
+  if gcc -O2 -Wall -Wextra -o "$TMP_BIN" "$SCRIPT_DIR/cw_md_hook.c" 2>/dev/null; then
+    mv -f "$TMP_BIN" "$MD_HELPER"
+  else
+    rm -f "$TMP_BIN"
+  fi
+fi
+
+"$PYTHON_BIN" -I - "$MCP_JSON" "$SETTINGS_JSON" "$PYTHON_BIN" "$TARGET_DIR" "$CW_HOME" "$CW_RUN" "$MD_HELPER" "$RESUME_SID" "$HOST_DIR" <<'PY'
+import json, os, shlex, sys
+mcp_path, settings_path, py_bin, target_dir, cw_home, cw_run, md_helper, resume_sid, host_dir = sys.argv[1:10]
+sys.path.insert(0, host_dir)
+from pathlib import Path
+from claude_watch.sessions import build_watch_code_permissions
+
+# Write ONLY watch-channel in mcp.json; omit --strict-mcp-config so Claude merges user/project/plugin MCPs cleanly!
+mcp_cfg = {
+    "mcpServers": {
+        "watch-channel": {
+            "command": py_bin,
+            "args": ["-I", "-m", "claude_watch.mcp_shim"],
+            "env": {
+                "CLAUDE_WATCH_HOME": cw_home,
+                "CLAUDE_WATCH_RUN_DIR": cw_run,
+                "CLAUDE_WATCH_MODE": "code",
+                "CLAUDE_WATCH_WORKTREE": target_dir,
+                "CLAUDE_WATCH_CLAUDE_SESSION_ID": resume_sid,
+            },
+        }
+    }
+}
+with open(mcp_path, "w", encoding="utf-8") as f:
+    json.dump(mcp_cfg, f, indent=2)
+
+def hook_cmd(sub: str, extra_env: str = "") -> str:
+    env_part = f"CLAUDE_WATCH_RUN_DIR={shlex.quote(cw_run)} CLAUDE_WATCH_HOME={shlex.quote(cw_home)}"
+    if extra_env:
+        env_part = f"{env_part} {extra_env}"
+    return f"cd / && {env_part} {shlex.quote(py_bin)} -I -m claude_watch.hooks {sub}"
+
+md_cmd = (
+    f"cd / && CLAUDE_WATCH_RUN_DIR={shlex.quote(cw_run)} {shlex.quote(md_helper)}"
+    if (md_helper and os.path.isfile(md_helper) and os.access(md_helper, os.X_OK))
+    else hook_cmd("message_display")
+)
+
+settings_cfg = {
+    "remoteControlAtStartup": True,
+    "permissions": build_watch_code_permissions(Path(cw_home), Path(cw_run)),
+    "hooks": {
+        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("pre_tool_use", "CLAUDE_WATCH_PRETOOL_LONGPOLL=1"), "timeout": 560}]}],
+        "MessageDisplay": [{"hooks": [{"type": "command", "command": md_cmd, "timeout": 2}]}],
+        "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("post_tool_use"), "timeout": 2}]}],
+        "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": 2}]}],
+        "Notification": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("notification"), "timeout": 2}]}],
+    },
+}
+with open(settings_path, "w", encoding="utf-8") as f:
+    json.dump(settings_cfg, f, indent=2)
+PY
+
+export DISABLE_AUTOUPDATER=1
+export MCP_PROTOCOL_NEGOTIATION=legacy
+echo "[cw] Starting PC-inherited Claude session with Watch channel in: $TARGET_DIR"
+cd "$TARGET_DIR"
+claude \
+  --permission-mode default \
+  --remote-control "$SESSION_NAME" \
+  --settings "$SETTINGS_JSON" \
+  --mcp-config "$MCP_JSON" \
+  --dangerously-load-development-channels server:watch-channel \
+  "${EXTRA_ARGS[@]}"

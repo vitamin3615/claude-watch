@@ -1,9 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val localPairProps = Properties().apply {
+    val f = file("local_pair.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun escapeBuildConfig(raw: String): String =
+    "\"" + raw.trim().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "com.claudewatch.wear"
@@ -13,12 +22,15 @@ android {
         applicationId = "com.claudewatch.watch"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 10
+        versionName = "1.0.0"
+        buildConfigField("String", "DEFAULT_RELAY_URL", escapeBuildConfig(localPairProps.getProperty("relay_url", "")))
+        buildConfigField("String", "DEFAULT_RELAY_GATE_KEY", escapeBuildConfig(localPairProps.getProperty("relay_gate_key", "")))
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -40,7 +52,9 @@ dependencies {
     implementation("androidx.wear.compose:compose-foundation:1.4.0")
     implementation("androidx.wear.compose:compose-material:1.4.0")
     implementation("androidx.wear.watchface:watchface-complications-data-source-ktx:1.2.1")
+    implementation("androidx.wear:wear-ongoing:1.0.0")
     implementation("androidx.wear:wear-remote-interactions:1.0.0")
+    implementation("androidx.wear:wear-input:1.2.0-alpha02")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

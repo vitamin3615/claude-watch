@@ -1,11 +1,15 @@
 package com.claudewatch.wear
 
+import android.app.ActivityOptions
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
@@ -129,6 +133,13 @@ class WatchSocketClient private constructor(private val appContext: Context) {
     private var pairingJob: Job? = null
 
     @Volatile
+    private var isActivityResumed: Boolean = false
+    @Volatile
+    private var authHostTsSec: Long = 0L
+    @Volatile
+    private var authElapsedMs: Long = 0L
+
+    @Volatile
     var onConversationPauseRequired: ((reason: String) -> Unit)? = null
     @Volatile
     var onEmptyTranscript: (() -> Unit)? = null
@@ -137,6 +148,50 @@ class WatchSocketClient private constructor(private val appContext: Context) {
         tts.diagReporter = { diagMap ->
             sendTtsDiag(diagMap)
         }
+    }
+
+    fun setActivityResumed(resumed: Boolean) {
+        isActivityResumed = resumed
+    }
+
+    fun clearAlertNotifications() {
+        runCatching {
+            val nm = appContext.getSystemService(NotificationManager::class.java)
+            nm.cancel(ALERT_NOTIF_ID)
+            nm.cancel(COMPLETION_NOTIF_ID)
+            nm.cancel(ATTENTION_NOTIF_ID)
+        }
+    }
+
+    private fun cancelApprovalNotification() {
+        runCatching {
+            appContext.getSystemService(NotificationManager::class.java).cancel(ALERT_NOTIF_ID)
+        }
+    }
+
+    private fun isActivelyViewing(): Boolean {
+        val pm = appContext.getSystemService(PowerManager::class.java)
+        return isActivityResumed && (pm?.isInteractive == true)
+    }
+
+    private fun isStaleReplay(envelopeTsSec: Long): Boolean {
+        val anchorHost = authHostTsSec
+        val anchorElapsed = authElapsedMs
+        if (envelopeTsSec <= 0L || anchorHost <= 0L || anchorElapsed <= 0L) return false
+        val estHostNowSec = anchorHost + ((SystemClock.elapsedRealtime() - anchorElapsed) / 1000L)
+        return (estHostNowSec - envelopeTsSec) >= 6L
+    }
+
+    private fun sendNotifyAck(notifyId: String, delivered: Boolean) {
+        if (notifyId.isBlank()) return
+        val payload = JsonObject(
+            mapOf(
+                "type" to JsonPrimitive("notify_ack"),
+                "notify_id" to JsonPrimitive(notifyId),
+                "delivered" to JsonPrimitive(delivered),
+            )
+        ).toString()
+        sendAuthenticatedOnly(payload)
     }
 
     fun isAuthenticated(): Boolean = synchronized(connLock) {
@@ -731,6 +786,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
     }
 
     fun clearPendingCard(requestId: String) {
+        cancelApprovalNotification()
         WatchStateStore.update { s ->
             if (s.pendingCard?.requestId == requestId) {
                 s.copy(pendingCard = null, submittingRequestId = null, phoneHandoffFailed = false, status = "Idle")
@@ -1111,6 +1167,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                                         "ts" to JsonPrimitive(nowSec),
                                         "watch_eph_pub_b64" to JsonPrimitive(myEphPubB64),
                                         "watch_sig" to JsonPrimitive(sig),
+                                        "caps" to JsonArray(listOf(JsonPrimitive("notify_ack"))),
                                     )
                                 ).toString()
                             } finally {
@@ -1138,6 +1195,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                                     "watch_id" to JsonPrimitive(keyStore.watchId),
                                     "ts" to JsonPrimitive(nowSec),
                                     "watch_sig" to JsonPrimitive(sig),
+                                    "caps" to JsonArray(listOf(JsonPrimitive("notify_ack"))),
                                 )
                             ).toString()
                             synchronized(txSendLock) {
@@ -1168,6 +1226,11 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 return
             }
             "ws_auth_ok" -> {
+                val hostTs = body["ts"]?.jsonPrimitive?.longOrNull ?: 0L
+                if (hostTs > 0L) {
+                    authHostTsSec = hostTs
+                    authElapsedMs = SystemClock.elapsedRealtime()
+                }
                 val advLanUrl = body["lan_url"]?.jsonPrimitive?.contentOrNull ?: ""
                 val advLanTls = body["lan_tls_spki_sha256"]?.jsonPrimitive?.contentOrNull ?: ""
                 if (advLanUrl.isNotBlank() && advLanTls.length == 64) {
@@ -1233,8 +1296,8 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     val updatedConvs = if (targetSid.isNotBlank()) {
                         s.sessionConversations + (targetSid to prevConv.copy(transcript = transcript))
                     } else s.sessionConversations
-                    val modeMode = if (s.conversationMode) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_PLAYBACK
-                    PttForegroundService.extendIfRunning(appContext, modeMode)
+                    val fgsMode = if (s.conversationMode) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_WORKING
+                    PttForegroundService.extendIfRunning(appContext, fgsMode, resetTurnTimer = false)
                     s.copy(
                         status = if (isForActive) "Thinking" else s.status,
                         sessionIdsByMode = updatedMap,
@@ -1366,14 +1429,31 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     )
                 }
                 onConversationPauseRequired?.invoke("approval_card")
-                vibrateAlert()
-                postAlertNotification(
-                    title = if (card.allowPermitted) "Approve ${card.toolName}?" else "Review ${card.toolName} on Phone",
-                    body = card.relativePath.ifBlank { card.reason },
-                )
+                val notifyId = body["notify_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val pushFallback = body["push_fallback"]?.jsonPrimitive?.booleanOrNull ?: false
+                val envTs = body["ts"]?.jsonPrimitive?.longOrNull ?: 0L
+                val staleSuppressed = pushFallback && isStaleReplay(envTs)
+                if (isActivelyViewing()) {
+                    if (!staleSuppressed) {
+                        vibrateForeground(VibrationEffect.createWaveform(longArrayOf(0, 140, 80, 140, 80, 180), -1))
+                    }
+                    sendNotifyAck(notifyId, delivered = !staleSuppressed)
+                } else if (staleSuppressed) {
+                    // ntfy already mirrored a wake ping; skip duplicate tray card & buzz!
+                    sendNotifyAck(notifyId, delivered = false)
+                } else {
+                    val posted = postNotification(
+                        channelId = ALERT_CHANNEL_ID,
+                        notifId = ALERT_NOTIF_ID,
+                        title = if (card.allowPermitted) "Approve ${card.toolName}?" else "Review ${card.toolName} on Phone",
+                        body = card.relativePath.ifBlank { card.reason },
+                    )
+                    sendNotifyAck(notifyId, delivered = posted)
+                }
             }
             "card_cancel" -> {
                 val reqId = body["request_id"]?.jsonPrimitive?.contentOrNull ?: ""
+                cancelApprovalNotification()
                 WatchStateStore.update { s ->
                     if (s.pendingCard?.requestId == reqId) {
                         s.copy(pendingCard = null, submittingRequestId = null, phoneHandoffFailed = false, status = "Working")
@@ -1384,6 +1464,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 val reqId = body["request_id"]?.jsonPrimitive?.contentOrNull ?: ""
                 val dec = body["decision"]?.jsonPrimitive?.contentOrNull ?: ""
                 val newExp = body["expires_at"]?.jsonPrimitive?.longOrNull
+                cancelApprovalNotification()
                 WatchStateStore.update { s ->
                     if (dec == "hold" && s.pendingCard?.requestId == reqId && newExp != null) {
                         s.copy(
@@ -1479,6 +1560,56 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 }
                 if (st.equals("idle", ignoreCase = true)) {
                     tts.markTurnFinalized()
+                }
+                val notifyKind = body["notify"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val notifyId = body["notify_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val durSec = body["dur_s"]?.jsonPrimitive?.longOrNull ?: 0L
+                val pushFallback = body["push_fallback"]?.jsonPrimitive?.booleanOrNull ?: false
+                val envTs = body["ts"]?.jsonPrimitive?.longOrNull ?: 0L
+                val staleSuppressed = pushFallback && isStaleReplay(envTs)
+                when (notifyKind) {
+                    "done" -> {
+                        val snapNow = WatchStateStore.state.value
+                        if (isActivelyViewing()) {
+                            if (!staleSuppressed) {
+                                if (durSec >= 10L) {
+                                    vibrateForeground(VibrationEffect.createWaveform(longArrayOf(0, 50, 70, 110), -1))
+                                } else if (snapNow.muted) {
+                                    vibrateForeground(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                                }
+                            }
+                            sendNotifyAck(notifyId, delivered = !staleSuppressed)
+                        } else if (staleSuppressed) {
+                            // ntfy already mirrored a wake ping; skip duplicate tray card & buzz!
+                            sendNotifyAck(notifyId, delivered = false)
+                        } else {
+                            val posted = postNotification(
+                                channelId = COMPLETION_CHANNEL_ID,
+                                notifId = COMPLETION_NOTIF_ID,
+                                title = "Task complete",
+                                body = "Check Claude Watch",
+                            )
+                            sendNotifyAck(notifyId, delivered = posted)
+                        }
+                    }
+                    "attention" -> {
+                        if (isActivelyViewing()) {
+                            if (!staleSuppressed) {
+                                vibrateForeground(VibrationEffect.createWaveform(longArrayOf(0, 120, 80, 120), -1))
+                            }
+                            sendNotifyAck(notifyId, delivered = !staleSuppressed)
+                        } else if (staleSuppressed) {
+                            sendNotifyAck(notifyId, delivered = false)
+                        } else {
+                            val posted = postNotification(
+                                channelId = ALERT_CHANNEL_ID,
+                                notifId = ATTENTION_NOTIF_ID,
+                                title = "Claude needs attention",
+                                body = summary.ifBlank { "Check Claude Watch" },
+                            )
+                            sendNotifyAck(notifyId, delivered = posted)
+                        }
+                    }
                 }
             }
             "session_detached" -> {
@@ -1917,38 +2048,105 @@ class WatchSocketClient private constructor(private val appContext: Context) {
         }
     }
 
-    private fun vibrateAlert() {
+    private fun vibrateForeground(effect: VibrationEffect) {
         runCatching {
             val vm = appContext.getSystemService(VibratorManager::class.java)
-            vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 120, 80, 120), -1))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_NOTIFICATION)
+                    .build()
+                vm.defaultVibrator.vibrate(effect, attrs)
+            } else {
+                vm.defaultVibrator.vibrate(effect)
+            }
         }
     }
 
-    private fun postAlertNotification(title: String, body: String) {
+    private fun ensureNotificationChannel(nm: NotificationManager, channelId: String) {
+        if (nm.getNotificationChannel(channelId) != null) return
+        val channel = when (channelId) {
+            COMPLETION_CHANNEL_ID -> NotificationChannel(
+                COMPLETION_CHANNEL_ID,
+                "Claude Watch Completions",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 50, 70, 110)
+            }
+            else -> NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Claude Watch Approvals",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotificationOpenIntent(requestCode: Int): PendingIntent {
+        val intent = Intent(appContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return runCatching {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+                PendingIntent.getActivity(appContext, requestCode, intent, flags, opts)
+            }.getOrElse {
+                PendingIntent.getActivity(appContext, requestCode, intent, flags)
+            }
+        }
+        return PendingIntent.getActivity(appContext, requestCode, intent, flags)
+    }
+
+    /**
+     * Post a DND-respecting, VISIBILITY_PRIVATE Wear OS notification.
+     * Returns true ONLY if notifications & the target channel are enabled (never checks DND interruptionFilter).
+     */
+    private fun postNotification(
+        channelId: String,
+        notifId: Int,
+        title: String,
+        body: String,
+        silent: Boolean = false,
+    ): Boolean {
         val nm = appContext.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(ALERT_CHANNEL_ID, "Claude Watch Approvals", NotificationManager.IMPORTANCE_HIGH)
-        )
-        val openIntent = PendingIntent.getActivity(
-            appContext,
-            0,
-            Intent(appContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notif = NotificationCompat.Builder(appContext, ALERT_CHANNEL_ID)
+        ensureNotificationChannel(nm, channelId)
+        val ch = nm.getNotificationChannel(channelId)
+        val enabled = nm.areNotificationsEnabled() && (ch == null || ch.importance != NotificationManager.IMPORTANCE_NONE)
+        if (!enabled) return false
+
+        val openIntent = buildNotificationOpenIntent(notifId)
+        val publicVersion = NotificationCompat.Builder(appContext, channelId)
+            .setSmallIcon(R.drawable.ic_complication_claude)
+            .setContentTitle("Claude Watch")
+            .setContentText("Check Watch")
+            .build()
+        val notif = NotificationCompat.Builder(appContext, channelId)
             .setSmallIcon(R.drawable.ic_complication_claude)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .setSilent(silent)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
-        runCatching { nm.notify(ALERT_NOTIF_ID, notif) }
+        return runCatching {
+            nm.notify(notifId, notif)
+            true
+        }.getOrDefault(false)
     }
 
     companion object {
         private const val ALERT_CHANNEL_ID = "cw_alerts"
+        private const val COMPLETION_CHANNEL_ID = "cw_completions"
         private const val ALERT_NOTIF_ID = 2002
+        private const val COMPLETION_NOTIF_ID = 2003
+        private const val ATTENTION_NOTIF_ID = 2004
         private val VALID_MODES = setOf("code", "chat")
         private val NON_RETRYABLE_REASONS = setOf(
             "idle_detach",

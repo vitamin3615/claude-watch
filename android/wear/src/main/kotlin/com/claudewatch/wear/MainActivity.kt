@@ -322,14 +322,26 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(if (ui.paired) WatchOverlay.NONE else WatchOverlay.PAIRING)
                 }
 
-                // Keep Watch display awake during active turns, Live mode, approvals, pairing & reader
+                // Keep Watch display awake for active mic/speech/approvals/reader; cap Sending/Thinking/Working at 20s
+                // so multi-minute tasks never drain OLED or expose text on wrist (FGS OngoingActivity keeps socket alive!).
+                val waitingForAgent = ui.status in WAITING_TURN_STATUSES
+                var waitScreenAwake by remember { mutableStateOf(false) }
+                LaunchedEffect(waitingForAgent) {
+                    if (waitingForAgent) {
+                        waitScreenAwake = true
+                        delay(20_000L)
+                        waitScreenAwake = false
+                    } else {
+                        waitScreenAwake = false
+                    }
+                }
                 val keepScreenAwake = ui.isRecording ||
-                    ui.conversationMode ||
                     ui.convArming ||
                     ui.pendingCard != null ||
                     ui.pendingPairing != null ||
                     overlay == WatchOverlay.RESPONSE_READER ||
-                    ui.status in ACTIVE_TURN_STATUSES
+                    ui.status == "Speaking" ||
+                    waitScreenAwake
                 DisposableEffect(keepScreenAwake) {
                     if (keepScreenAwake) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -542,12 +554,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        socketClient.setActivityResumed(true)
+        socketClient.clearAlertNotifications()
         ttsManager.warmUp()
         lifecycleScope.launch(Dispatchers.IO) {
             if (keyStoreManager.isPaired() && keyStoreManager.isUnlocked()) {
                 socketClient.ensureConnected()
             }
         }
+    }
+
+    override fun onPause() {
+        socketClient.setActivityResumed(false)
+        super.onPause()
     }
 
     // --- Hands-Free Conversation Mode & Push-to-Talk Controller ---
@@ -743,9 +762,9 @@ class MainActivity : ComponentActivity() {
                         val nextFgsMode = if (WatchStateStore.state.value.conversationMode) {
                             PttForegroundService.MODE_CONVERSATION
                         } else {
-                            PttForegroundService.MODE_PLAYBACK
+                            PttForegroundService.MODE_WORKING
                         }
-                        PttForegroundService.extendIfRunning(this@MainActivity, nextFgsMode)
+                        PttForegroundService.extendIfRunning(this@MainActivity, nextFgsMode, resetTurnTimer = true)
                         WatchStateStore.update { it.copy(isRecording = false, status = "Sending") }
                         socketClient.submitVoiceTurn(result.framedOpus)
                     }
@@ -834,7 +853,11 @@ class MainActivity : ComponentActivity() {
         audioPipeline.stopPlayback()
         val cancelledTid = ttsManager.bargeInStop()
         socketClient.sendTtsCancel(cancelledTid)
-        PttForegroundService.startFromVisibleActivity(this, PttForegroundService.MODE_PLAYBACK)
+        PttForegroundService.startFromVisibleActivity(
+            this,
+            PttForegroundService.MODE_WORKING,
+            resetTurnTimer = true,
+        )
         WatchStateStore.update { it.copy(status = "Sending", lastError = "") }
         socketClient.submitTextTurn(text)
     }
@@ -939,6 +962,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val REMOTE_INPUT_KEY = "cw_remote_text"
         private val ACTIVE_TURN_STATUSES = setOf("Sending", "Thinking", "Working", "Speaking")
+        private val WAITING_TURN_STATUSES = setOf("Sending", "Thinking", "Working")
     }
 }
 

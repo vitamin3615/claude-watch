@@ -386,8 +386,23 @@ def handle_notification(sock_path: Path, payload: dict[str, Any]) -> int:
             "kind": "hook_notification",
             "session_id": _opt_str(payload, "session_id"),
             "cwd": _opt_str(payload, "cwd"),
+            "notification_type": _opt_str(payload, "notification_type"),
             "message": _opt_str(payload, "message"),
         },
+    )
+    return 0
+
+
+def handle_user_prompt_submit(sock_path: Path, payload: dict[str, Any]) -> int:
+    """Stamp turn start on PC prompts without ever forwarding prompt content or writing stdout."""
+    _send_and_ack(
+        sock_path,
+        {
+            "kind": "hook_user_prompt_submit",
+            "session_id": _opt_str(payload, "session_id"),
+            "cwd": _opt_str(payload, "cwd"),
+        },
+        timeout_s=0.2,
     )
     return 0
 
@@ -411,6 +426,8 @@ def main() -> None:
         rc = handle_stop(sock_path, payload)
     elif mode == "notification":
         rc = handle_notification(sock_path, payload)
+    elif mode == "user_prompt_submit":
+        rc = handle_user_prompt_submit(sock_path, payload)
     else:
         rc = 0
     sys.exit(rc)

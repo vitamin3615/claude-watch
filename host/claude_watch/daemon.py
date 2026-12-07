@@ -62,6 +62,7 @@ from claude_watch.e2ee import (
     build_relay_subprotocol,
     detect_primary_lan_ip,
 )
+from claude_watch.notify import NtfyNotifier
 from claude_watch.policy import PolicyDecision, Tier, evaluate_tool_call, verify_toctou_invariant
 from claude_watch.sessions import (
     MAX_BG_WATCH_SESSIONS,
@@ -229,6 +230,8 @@ class RegisteredSession:
     last_reply: str = ""
     last_reply_turn_id: str = ""
     last_reply_lang: str = "en-US"
+    busy_since: float = 0.0
+    turn_origin: str = ""  # "watch" | "pc" | ""
 
 
 @dataclass
@@ -262,6 +265,7 @@ class WatchPeer:
     e2ee: E2eeSession | None = None
     pending_eph: EphemeralX25519 | None = None
     authenticated: bool = False
+    caps: set[str] = field(default_factory=set)
 
 
 class BridgeDaemon:
@@ -269,6 +273,7 @@ class BridgeDaemon:
         self,
         config: HostConfig,
         speech: SpeechEngine | None = None,
+        notifier: NtfyNotifier | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_dirs()
@@ -278,6 +283,12 @@ class BridgeDaemon:
         # TLS cert/key setup happens AFTER acquiring exclusive PID flock in start() so duplicate launches cannot touch TLS files.
         self.tls_fingerprint = ""
         self.speech: SpeechEngine = speech if speech is not None else MockSpeechEngine()
+        self.notifier: NtfyNotifier = notifier if notifier is not None else NtfyNotifier(
+            config.notify_config_path,
+            audit_fn=self.audit.log,
+            cooldown_seconds=config.notify_cooldown_seconds,
+            daily_cap=config.notify_daily_cap,
+        )
 
         self.sessions: dict[str, RegisteredSession] = {}
         self.mode_to_session: dict[str, str] = {}
@@ -316,6 +327,7 @@ class BridgeDaemon:
         self._managed_ptys: dict[str, ManagedPtySession] = {}
         self._auto_spawn_lock = asyncio.Lock()
         self._cancelled_turns: collections.deque[str] = collections.deque(maxlen=32)
+        self._pending_notify_acks: dict[str, tuple[frozenset[Any], asyncio.Future[bool]]] = {}
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         t = asyncio.create_task(coro)
@@ -389,10 +401,12 @@ class BridgeDaemon:
             return True
         except Exception:
             self.ws_clients.discard(ws)
+            self._wake_notify_acks_for_ws(ws)
             if peer is not None:
                 peer.authenticated = False
                 peer.e2ee = None
                 peer.pending_eph = None
+                peer.caps.clear()
             if peer is None or peer.path_id != "relay":
                 self.ws_peers.pop(ws, None)
             # Abort transport immediately instead of awaiting unbounded ws.close() while holding _ws_send_lock!
@@ -439,6 +453,118 @@ class BridgeDaemon:
                 return
             raw = self.wrap_host_signed(msg_type, payload)
             await asyncio.gather(*(self._send_ws_bounded(ws, raw) for ws in clients), return_exceptions=True)
+
+    # --- Long-Running Task Busy Tracking & Zero-Content ntfy Ack-or-Fallback (v1.1.0) ---
+
+    def _is_at_desk_for_notifications(self) -> bool:
+        """Check at_desk with 12h mtime TTL strictly for notification suppression (approval bypass unchanged)."""
+        p = self.config.desk_presence_path
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False
+        age_s = time.time() - st.st_mtime
+        return age_s <= float(self.config.desk_presence_ttl_seconds)
+
+    def _is_session_busy(self, sess: RegisteredSession | None, now_mono: float) -> bool:
+        return bool(
+            sess is not None
+            and sess.busy_since > 0.0
+            and (now_mono - sess.busy_since) < float(self.config.active_turn_max_seconds)
+        )
+
+    def _mark_pc_turn_busy_if_idle(self, sess: RegisteredSession, now_mono: float) -> None:
+        """Write-once busy_since stamp for PC turns (never refreshed so repeated hooks cannot extend the 2h cap)."""
+        if sess.busy_since == 0.0:
+            sess.busy_since = now_mono
+            sess.turn_origin = "pc"
+
+    def _connected_authenticated_clients(self) -> list[Any]:
+        return [
+            ws
+            for ws in self.ws_clients
+            if not (
+                (p := self.ws_peers.get(ws)) is not None
+                and p.path_id == "relay"
+                and p.e2ee is None
+            )
+        ]
+
+    def _wake_notify_acks_for_ws(self, ws: Any) -> None:
+        """Resolve any pending notify_ack futures whose only remaining peer just disconnected."""
+        for nid, (targets, fut) in list(self._pending_notify_acks.items()):
+            if ws not in targets or fut.done():
+                continue
+            still_alive = any(c in self.ws_clients and c is not ws for c in targets)
+            if not still_alive:
+                fut.set_result(False)
+
+    def _prepare_notify_delivery(
+        self,
+        *,
+        kind: str,
+        at_desk: bool,
+        approval_key: tuple[str, str] | None = None,
+    ) -> tuple[str, bool, list[Any], bool, asyncio.Future[bool] | None]:
+        """Register notify_ack future strictly BEFORE broadcast so fast LAN acks can never race."""
+        notify_id = f"ev-{generate_nonce_b64(16)}"
+        push_fallback = (not at_desk) and self.notifier.is_enabled_cached()
+        clients = self._connected_authenticated_clients()
+        any_ack_cap = any("notify_ack" in self.ws_peers[c].caps for c in clients if c in self.ws_peers)
+        fut: asyncio.Future[bool] | None = None
+        if clients and (not at_desk) and (approval_key is not None or any_ack_cap):
+            fut = asyncio.get_running_loop().create_future()
+            self._pending_notify_acks[notify_id] = (frozenset(clients), fut)
+        return notify_id, push_fallback, clients, any_ack_cap, fut
+
+    def _finalize_notify_delivery(
+        self,
+        *,
+        notify_id: str,
+        kind: str,
+        at_desk: bool,
+        clients: list[Any],
+        any_ack_cap: bool,
+        fut: asyncio.Future[bool] | None,
+        approval_key: tuple[str, str] | None = None,
+    ) -> None:
+        """Schedule ack wait or fire immediate 0ms ntfy fallback; never raises."""
+        if at_desk:
+            return
+        if not clients or (approval_key is None and not any_ack_cap):
+            self.notifier.submit(kind)
+            return
+        if fut is not None:
+            self._spawn(self._wait_ack_or_ntfy(notify_id, kind, fut, approval_key=approval_key))
+
+    async def _wait_ack_or_ntfy(
+        self,
+        notify_id: str,
+        kind: str,
+        fut: asyncio.Future[bool],
+        *,
+        approval_key: tuple[str, str] | None = None,
+    ) -> None:
+        try:
+            delivered = False
+            try:
+                delivered = await asyncio.wait_for(fut, timeout=float(self.config.notify_ack_timeout_seconds))
+            except asyncio.TimeoutError:
+                delivered = False
+            if delivered:
+                return
+            if approval_key is not None:
+                sid, req_id = approval_key
+                slot = self.pending_slots.get(sid)
+                if slot is None or slot.request_id != req_id:
+                    return
+            self.notifier.submit(kind)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.audit.log("notify_failed", {"kind": kind, "err": type(exc).__name__, "http_status": 0})
+        finally:
+            self._pending_notify_acks.pop(notify_id, None)
 
     async def _emit_spoken_text(
         self,
@@ -883,6 +1009,12 @@ class BridgeDaemon:
                     await self._handle_hook_notification(msg, peer_claude_pid)
                     break
 
+                elif kind == "hook_user_prompt_submit":
+                    writer.write(b"1")
+                    await writer.drain()
+                    self._handle_hook_user_prompt_submit(msg, peer_claude_pid)
+                    break
+
                 elif kind == "channel_permission_request" and registered_sess is not None:
                     self._spawn(self._process_channel_permission_request(registered_sess, msg))
 
@@ -1156,6 +1288,7 @@ class BridgeDaemon:
         sess = self._match_session_for_hook(peer_claude_pid, str(msg.get("session_id", "")), str(msg.get("cwd", "")))
         if sess is None:
             return
+        self._mark_pc_turn_busy_if_idle(sess, time.monotonic())
         sid = sess.session_id
         hook_tool = str(msg.get("tool_name", ""))
         hook_fp = str(msg.get("file_path", ""))
@@ -1193,6 +1326,7 @@ class BridgeDaemon:
         )
         if sess is None:
             return
+        self._mark_pc_turn_busy_if_idle(sess, time.monotonic())
         # Strictly speak ONLY turns originated by the paired Galaxy Watch (never desk-typed chatter!)
         if self.active_turn is None or self.active_turn[0] != sess.session_id:
             return
@@ -1246,6 +1380,7 @@ class BridgeDaemon:
 
         if sess is None:
             return {"decision": "deny" if is_managed_pty else "passthrough", "reason": "unmatched_session"}
+        self._mark_pc_turn_busy_if_idle(sess, time.monotonic())
 
         # Opportunistically capture Remote Control bridge session ID from hook env if available
         bridge_sid = sanitize_display_text(str(msg.get("bridge_session_id", "")), max_len=128).strip()
@@ -1349,6 +1484,12 @@ class BridgeDaemon:
                 self._spawn(self._emit_spoken_text(sid, sess.mode, cue, is_whisper=True))
 
             remote_url = self._resolve_remote_url(sess)
+            at_desk = self._is_at_desk_for_notifications()
+            notify_id, push_fallback, ack_clients, any_ack_cap, ack_fut = self._prepare_notify_delivery(
+                kind="approval",
+                at_desk=at_desk,
+                approval_key=(sid, request_id),
+            )
             await self.broadcast_to_watch(
                 "approval_card",
                 {
@@ -1360,8 +1501,19 @@ class BridgeDaemon:
                     "allow_permitted": (decision.tier == Tier.TIER_1),
                     "supports_desk_escape": not is_managed_pty,
                     "remote_url": remote_url,
+                    "notify_id": notify_id,
+                    "push_fallback": push_fallback,
                     **decision.to_watch_card_fields(),
                 },
+            )
+            self._finalize_notify_delivery(
+                notify_id=notify_id,
+                kind="approval",
+                at_desk=at_desk,
+                clients=ack_clients,
+                any_ack_cap=any_ack_cap,
+                fut=ack_fut,
+                approval_key=(sid, request_id),
             )
 
             # Watch for hook EOF (if Claude cancels the tool call mid-wait) alongside Watch verdict!
@@ -1414,11 +1566,28 @@ class BridgeDaemon:
                 return {"decision": "deny", "reason": "watch_timeout_managed_pty"}
             return {"decision": "ask", "reason": "watch_timeout_parked"}
 
+    def _handle_hook_user_prompt_submit(self, msg: dict[str, Any], peer_claude_pid: int | None) -> None:
+        sess = self._match_session_for_hook(peer_claude_pid, str(msg.get("session_id", "")), str(msg.get("cwd", "")))
+        if sess is None:
+            return
+        now_mono = time.monotonic()
+        # Ignore channel-injection echo immediately following a Watch-started turn; write-once while busy_since == 0.0
+        if sess.turn_origin == "watch" and sess.busy_since > 0.0 and (now_mono - sess.busy_since) < 5.0:
+            return
+        self._mark_pc_turn_busy_if_idle(sess, now_mono)
+
     async def _handle_hook_stop(self, msg: dict[str, Any], peer_claude_pid: int | None) -> None:
         sess = self._match_session_for_hook(peer_claude_pid, str(msg.get("session_id", "")), str(msg.get("cwd", "")))
         if sess is None:
             return
         sid = sess.session_id
+        now_mono = time.monotonic()
+        origin = sess.turn_origin or ("watch" if (self.active_turn and self.active_turn[0] == sid) else "pc")
+        dur_s = int(max(0.0, now_mono - sess.busy_since)) if sess.busy_since > 0.0 else 0
+        sess.busy_since = 0.0
+        sess.turn_origin = ""
+        sess.last_activity = now_mono
+
         cancelled_req_id: str | None = None
         async with self._get_session_lock(sid):
             slot = self.pending_slots.pop(sid, None)
@@ -1447,29 +1616,76 @@ class BridgeDaemon:
             self.md_tracker.clear_turn(turn_id)
             self.store.finish_turn(turn_id)
             self.active_turn = None
-        await self.broadcast_to_watch(
-            "session_status",
-            {
-                "session_id": sid,
-                "mode": sess.mode,
-                "state": "idle",
-                "summary": sanitize_display_text(str(msg.get("summary", "Turn complete")), 160),
-            },
-        )
+
+        at_desk = self._is_at_desk_for_notifications()
+        is_watch_origin = origin == "watch"
+        should_notify = is_watch_origin or ((not at_desk) and dur_s >= float(self.config.notify_min_pc_turn_seconds))
+
+        status_payload: dict[str, Any] = {
+            "session_id": sid,
+            "mode": sess.mode,
+            "state": "idle",
+            "summary": sanitize_display_text(str(msg.get("summary", "Turn complete")), 160),
+        }
+        if should_notify:
+            self.last_watch_activity = time.monotonic()
+            notify_id, push_fallback, ack_clients, any_ack_cap, ack_fut = self._prepare_notify_delivery(
+                kind="done",
+                at_desk=at_desk,
+            )
+            status_payload["notify"] = "done"
+            status_payload["notify_id"] = notify_id
+            status_payload["dur_s"] = dur_s
+            status_payload["push_fallback"] = push_fallback
+            await self.broadcast_to_watch("session_status", status_payload)
+            self._finalize_notify_delivery(
+                notify_id=notify_id,
+                kind="done",
+                at_desk=at_desk,
+                clients=ack_clients,
+                any_ack_cap=any_ack_cap,
+                fut=ack_fut,
+            )
+        else:
+            await self.broadcast_to_watch("session_status", status_payload)
 
     async def _handle_hook_notification(self, msg: dict[str, Any], peer_claude_pid: int | None) -> None:
         sess = self._match_session_for_hook(peer_claude_pid, str(msg.get("session_id", "")), str(msg.get("cwd", "")))
         if sess is None:
             return
-        await self.broadcast_to_watch(
-            "session_status",
-            {
-                "session_id": sess.session_id,
-                "mode": sess.mode,
-                "state": "notification",
-                "summary": sanitize_display_text(str(msg.get("message", "")), 200),
-            },
-        )
+        notif_type = sanitize_display_text(str(msg.get("notification_type", "")), max_len=64).strip().lower()
+        summary = sanitize_display_text(str(msg.get("message", "")), 200)
+        at_desk = self._is_at_desk_for_notifications()
+        # Skip Claude Code's idle_prompt (~60s after Stop) and suppress duplicate attention when
+        # an approval_card is already active for this session!
+        has_active_approval = sess.session_id in self.pending_slots
+        should_notify = (notif_type != "idle_prompt") and (not at_desk) and (not has_active_approval)
+        status_payload: dict[str, Any] = {
+            "session_id": sess.session_id,
+            "mode": sess.mode,
+            "state": "notification",
+            "summary": summary,
+        }
+        if should_notify:
+            self.last_watch_activity = time.monotonic()
+            notify_id, push_fallback, ack_clients, any_ack_cap, ack_fut = self._prepare_notify_delivery(
+                kind="attention",
+                at_desk=at_desk,
+            )
+            status_payload["notify"] = "attention"
+            status_payload["notify_id"] = notify_id
+            status_payload["push_fallback"] = push_fallback
+            await self.broadcast_to_watch("session_status", status_payload)
+            self._finalize_notify_delivery(
+                notify_id=notify_id,
+                kind="attention",
+                at_desk=at_desk,
+                clients=ack_clients,
+                any_ack_cap=any_ack_cap,
+                fut=ack_fut,
+            )
+        else:
+            await self.broadcast_to_watch("session_status", status_payload)
 
     # --- Authenticated WebSocket Handler (Direct LAN TLS 1.3 WSS + Outbound Cloudflare Relay E2EE) ---
 
@@ -1576,6 +1792,16 @@ class BridgeDaemon:
         elif mtype == "sessions_refresh":
             self.last_watch_activity = time.monotonic()
             self._spawn(self._send_sessions_refresh(ws))
+        elif mtype == "notify_ack":
+            nid = str(msg.get("notify_id", "")).strip()
+            delivered_raw = msg.get("delivered", True)
+            delivered = bool(delivered_raw) if isinstance(delivered_raw, bool) else True
+            entry = self._pending_notify_acks.get(nid)
+            if entry is not None and ws in entry[0]:
+                self._pending_notify_acks.pop(nid, None)
+                if not entry[1].done():
+                    entry[1].set_result(delivered)
+                self.last_watch_activity = time.monotonic()
         elif mtype == "tts_cancel":
             tid = sanitize_display_text(str(msg.get("turn_id", "")), max_len=64).strip()
             if tid:
@@ -1621,9 +1847,13 @@ class BridgeDaemon:
                 self._expected_bg_last_exchange.pop(sid, None)
                 await asyncio.to_thread(m.stop)
         while len(self._managed_ptys) >= MAX_BG_WATCH_SESSIONS:
+            now_mono = time.monotonic()
             busy_sids = set(self.pending_slots.keys())
             if self.active_turn is not None:
                 busy_sids.add(self.active_turn[0])
+            for k in self._managed_ptys.keys():
+                if self._is_session_busy(self.sessions.get(k), now_mono):
+                    busy_sids.add(k)
             candidates = [k for k in self._managed_ptys.keys() if k not in busy_sids]
             if not candidates:
                 candidates = [k for k in self._managed_ptys.keys() if k not in self.pending_slots]
@@ -1959,6 +2189,7 @@ class BridgeDaemon:
             if counted_unauth:
                 self._unauth_ws_count = max(0, self._unauth_ws_count - 1)
             self.ws_clients.discard(ws)
+            self._wake_notify_acks_for_ws(ws)
             self.ws_peers.pop(ws, None)
 
     async def _relay_client_loop(self) -> None:
@@ -2019,18 +2250,22 @@ class BridgeDaemon:
                                         if pair_task is not None and not pair_task.done():
                                             pair_task.cancel()
                                         self.ws_clients.discard(ws)
+                                        self._wake_notify_acks_for_ws(ws)
                                         peer.authenticated = False
                                         peer.e2ee = None
                                         peer.pending_eph = None
+                                        peer.caps.clear()
                                         auth_nonce = generate_nonce_b64(24)
                                         await self._send_auth_challenge(peer, auth_nonce)
                                     elif rev == "peer_offline":
                                         if pair_task is not None and not pair_task.done():
                                             pair_task.cancel()
                                         self.ws_clients.discard(ws)
+                                        self._wake_notify_acks_for_ws(ws)
                                         peer.authenticated = False
                                         peer.e2ee = None
                                         peer.pending_eph = None
+                                        peer.caps.clear()
                                         auth_nonce = generate_nonce_b64(24)
                                     continue
                             except Exception:
@@ -2072,9 +2307,11 @@ class BridgeDaemon:
                         except E2eeError as exc:
                             self.audit.log("relay_e2ee_rejected", {"error": str(exc)})
                             self.ws_clients.discard(ws)
+                            self._wake_notify_acks_for_ws(ws)
                             peer.authenticated = False
                             peer.e2ee = None
                             peer.pending_eph = None
+                            peer.caps.clear()
                             auth_nonce = generate_nonce_b64(24)
                             await self._send_auth_challenge(peer, auth_nonce)
                             continue
@@ -2096,6 +2333,7 @@ class BridgeDaemon:
                     pair_task.cancel()
                 if ws is not None:
                     self.ws_clients.discard(ws)
+                    self._wake_notify_acks_for_ws(ws)
                     self.ws_peers.pop(ws, None)
             # Only reset backoff after a healthy 30s connection (prevents tight reconnect spin loops!)
             if connected_at > 0.0 and (time.monotonic() - connected_at) >= 30.0:
@@ -2165,7 +2403,13 @@ class BridgeDaemon:
                 self.audit.log("ws_auth_rejected", {"watch_id": sanitize_display_text(watch_id, 64)})
                 return False
 
-        self.audit.log("ws_auth_ok", {"watch_id": watch_id, "path": peer.path_id, "e2ee": peer.e2ee is not None})
+        raw_caps = msg.get("caps")
+        if isinstance(raw_caps, list):
+            peer.caps = {str(c).strip()[:32] for c in raw_caps[:16] if isinstance(c, str) and c.strip()}
+        else:
+            peer.caps.clear()
+
+        self.audit.log("ws_auth_ok", {"watch_id": watch_id, "path": peer.path_id, "e2ee": peer.e2ee is not None, "caps": sorted(peer.caps)})
         sessions_snap = await self._build_sessions_payload(include_history=True)
         sent = await self._send_signed(
             ws,
@@ -2501,6 +2745,8 @@ class BridgeDaemon:
             return
 
         self.active_turn = (sid, turn_id)
+        live_sess.busy_since = time.monotonic()
+        live_sess.turn_origin = "watch"
         self._turn_epoch += 1
         turn_epoch = self._turn_epoch
         try:
@@ -2516,6 +2762,8 @@ class BridgeDaemon:
             self.store.abort_turn(turn_id)
             if self.active_turn == (sid, turn_id):
                 self.active_turn = None
+            live_sess.busy_since = 0.0
+            live_sess.turn_origin = ""
             self.audit.log("shim_write_failed", {"session_id": sid, "error": str(exc)})
             await self._send_turn_reply(ws, "error", {"code": "shim_disconnected"})
             return
@@ -2643,8 +2891,11 @@ class BridgeDaemon:
         self.active_turn = (sid, turn_id)
         self._turn_epoch += 1
         turn_epoch = self._turn_epoch
-        sess.last_activity = time.monotonic()
-        self.last_watch_activity = time.monotonic()
+        now_mono = time.monotonic()
+        sess.busy_since = now_mono
+        sess.turn_origin = "watch"
+        sess.last_activity = now_mono
+        self.last_watch_activity = now_mono
 
         try:
             await self._send_to_shim(
@@ -2659,6 +2910,8 @@ class BridgeDaemon:
             self.store.abort_turn(turn_id)
             if self.active_turn == (sid, turn_id):
                 self.active_turn = None
+            sess.busy_since = 0.0
+            sess.turn_origin = ""
             self.audit.log("shim_write_failed", {"session_id": sid, "error": str(exc)})
             await self._send_turn_reply(ws, "error", {"code": "shim_disconnected"})
             return
@@ -2891,11 +3144,34 @@ class BridgeDaemon:
             await asyncio.sleep(15)
             try:
                 now_mono = time.monotonic()
-                # Reap Watch-spawned managed PTY sessions idle > 15m (never reap sessions with active turn/approval!)
+
+                # Reap expired busy_since flags and orphaned active_turn past 2h wall cap (prevents infinite lock!)
+                for sess in list(self.sessions.values()):
+                    if sess.busy_since > 0.0 and not self._is_session_busy(sess, now_mono):
+                        if sess.session_id not in self.pending_slots:
+                            sess.busy_since = 0.0
+                            sess.turn_origin = ""
+                            self.audit.log("session_busy_expired", {"session_id": sess.session_id})
+                if self.active_turn is not None:
+                    at_sid, at_tid = self.active_turn
+                    at_sess = self.sessions.get(at_sid)
+                    if at_sess is None or (
+                        at_sid not in self.pending_slots
+                        and at_sess.busy_since == 0.0
+                    ):
+                        self.store.finish_session_turns(at_sid)
+                        self.active_turn = None
+                        self.audit.log("active_turn_orphaned", {"session_id": at_sid, "turn_id": at_tid})
+
+                # Reap Watch-spawned managed PTY sessions idle > 15m (never reap sessions with active turn/work/approval!)
                 for sid, managed in list(self._managed_ptys.items()):
-                    if sid in self.pending_slots or (self.active_turn and self.active_turn[0] == sid):
-                        continue
                     sess = self.sessions.get(sid)
+                    if (
+                        sid in self.pending_slots
+                        or (self.active_turn and self.active_turn[0] == sid)
+                        or self._is_session_busy(sess, now_mono)
+                    ):
+                        continue
                     last_act = sess.last_activity if sess is not None else managed.started_at
                     if not managed.is_alive() or (now_mono - last_act) > self.config.idle_detach_seconds:
                         self.audit.log("bg_session_idle_reaped", {"session_id": sid, "pid": managed.proc.pid})
@@ -2903,18 +3179,23 @@ class BridgeDaemon:
                         self._expected_bg_sessions.pop(sid, None)
                         await asyncio.to_thread(managed.stop)
 
-                if self.ws_clients and (now_mono - self.last_watch_activity) > self.config.idle_detach_seconds:
+                any_busy = bool(self.pending_slots) or (self.active_turn is not None) or any(
+                    self._is_session_busy(s, now_mono) for s in self.sessions.values()
+                )
+                if self.ws_clients and (not any_busy) and (now_mono - self.last_watch_activity) > self.config.idle_detach_seconds:
                     idle_s = int(now_mono - self.last_watch_activity)
                     self.audit.log("idle_auto_detach", {"idle_seconds": idle_s})
                     await self.broadcast_to_watch("session_detached", {"reason": "idle_timeout_15m"})
                     for ws in list(self.ws_clients):
                         self.ws_clients.discard(ws)
+                        self._wake_notify_acks_for_ws(ws)
                         peer = self.ws_peers.get(ws)
                         if peer is not None and peer.path_id == "relay":
                             # Keep Host's outbound Relay connection alive; Watch will close its end & re-auth on wake!
                             peer.authenticated = False
                             peer.e2ee = None
                             peer.pending_eph = None
+                            peer.caps.clear()
                         else:
                             try:
                                 await ws.close(code=1000, reason="idle_detach")
@@ -2988,6 +3269,7 @@ class BridgeDaemon:
         self._md_task = asyncio.create_task(self._md_worker())
         self._tts_task = asyncio.create_task(self._tts_worker())
         self._idle_task = asyncio.create_task(self._idle_watchdog())
+        self.notifier.start()
         if self.config.relay_url and self.config.relay_gate_secret:
             self._relay_task = asyncio.create_task(self._relay_client_loop())
         self.audit.log(
@@ -3008,6 +3290,11 @@ class BridgeDaemon:
             t.cancel()
         if core_tasks:
             await asyncio.gather(*core_tasks, return_exceptions=True)
+        for _nid, (_targets, fut) in list(self._pending_notify_acks.items()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_notify_acks.clear()
+        self.notifier.stop()
         for slot in list(self.pending_slots.values()):
             if slot.poll_future is not None and not slot.poll_future.done():
                 slot.poll_future.set_result({"decision": "deny" if slot.is_managed_pty else "ask", "reason": "daemon_stopping"})

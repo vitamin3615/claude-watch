@@ -36,7 +36,7 @@ from claude_watch.store import StateStore
 import websockets
 
 
-async def run_simulator(ws_url: str, cert_path: Path, watch_id: str, auto_pair: bool) -> None:
+async def run_simulator(ws_url: str, cert_path: Path, watch_id: str, auto_pair: bool, *, ack_notifications: bool = True) -> None:
     cfg = HostConfig()
     watch_key_path = cfg.home_dir / "sim_watch_ecdsa_p256.pem"
     watch = EcdsaKeyPair.load_or_create(watch_key_path)
@@ -125,7 +125,10 @@ async def run_simulator(ws_url: str, cert_path: Path, watch_id: str, auto_pair: 
                     timestamp=ts_now,
                 )
             )
-            await ws.send(json.dumps({"type": "ws_auth", "watch_id": watch_id, "ts": ts_now, "watch_sig": auth_sig}))
+            auth_payload: dict[str, object] = {"type": "ws_auth", "watch_id": watch_id, "ts": ts_now, "watch_sig": auth_sig}
+            if ack_notifications:
+                auth_payload["caps"] = ["notify_ack"]
+            await ws.send(json.dumps(auth_payload))
             resp = verify_host_msg(await ws.recv())
             assert resp and resp["type"] == "ws_auth_ok", f"WS auth failed: {resp}"
             print(f"[SIM-WATCH] Authenticated as '{watch_id}' (sessions={resp.get('sessions')}).")
@@ -143,6 +146,9 @@ async def run_simulator(ws_url: str, cert_path: Path, watch_id: str, auto_pair: 
                 body = verify_host_msg(raw)
                 if body is None:
                     continue
+                nid = body.get("notify_id")
+                if ack_notifications and isinstance(nid, str) and nid.strip():
+                    await ws.send(json.dumps({"type": "notify_ack", "notify_id": nid.strip(), "delivered": True}))
                 t = body["type"]
                 msg_mode = str(body.get("mode", ""))
                 if body.get("session_id") and msg_mode in session_ids_by_mode:
@@ -288,8 +294,9 @@ def main() -> None:
     ap.add_argument("--cert", default=str(cfg.tls_cert_path))
     ap.add_argument("--watch-id", default="desktop-sim-watch")
     ap.add_argument("--auto-pair", action="store_true", help="Explicitly pair simulator key (refuses overwriting real watch)")
+    ap.add_argument("--no-ack", action="store_true", help="Do not advertise or send notify_ack (simulates Watch in Doze)")
     args = ap.parse_args()
-    asyncio.run(run_simulator(args.ws_url, Path(args.cert), args.watch_id, args.auto_pair))
+    asyncio.run(run_simulator(args.ws_url, Path(args.cert), args.watch_id, args.auto_pair, ack_notifications=not args.no_ack))
 
 
 if __name__ == "__main__":

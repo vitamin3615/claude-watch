@@ -121,6 +121,7 @@ settings_cfg = {
     "hooks": {
         "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("pre_tool_use", "CLAUDE_WATCH_PRETOOL_LONGPOLL=1"), "timeout": 560}]}],
         "MessageDisplay": [{"hooks": [{"type": "command", "command": md_cmd, "timeout": 2}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": hook_cmd("user_prompt_submit"), "timeout": 2}]}],
         "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("post_tool_use"), "timeout": 2}]}],
         "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": 2}]}],
         "Notification": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("notification"), "timeout": 2}]}],

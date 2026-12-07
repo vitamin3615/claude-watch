@@ -773,6 +773,7 @@ def _write_bg_configs(
                     }
                 ],
                 "MessageDisplay": [{"hooks": [{"type": "command", "command": md_cmd, "timeout": 2}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": hook_cmd("user_prompt_submit"), "timeout": 2}]}],
                 "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("post_tool_use"), "timeout": 2}]}],
                 "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": 2}]}],
                 "Notification": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd("notification"), "timeout": 2}]}],
@@ -889,11 +890,12 @@ def spawn_managed_watch_session(
     else:
         cmd.extend(["--session-id", effective_claude_sid])
 
-    # Strip daemon relay secrets and nested-Claude env markers from child process environment
+    # Strip daemon relay/notify secrets and nested-Claude env markers from child process environment
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith("CLAUDE_WATCH_RELAY_")
+        and not k.startswith("CLAUDE_WATCH_NTFY_")
         and k != "CLAUDECODE"
         and not k.startswith("CLAUDECODE_")
         and k != "CLAUDE_CODE_ENTRYPOINT"

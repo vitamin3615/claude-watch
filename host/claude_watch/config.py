@@ -40,7 +40,15 @@ class HostConfig:
     max_turns_per_10_min: int = 12
     max_turns_per_hour: int = 50
     idle_detach_seconds: int = 900         # 15-minute host idle session ceiling
+    active_turn_max_seconds: int = 7200    # 2-hour hard wall cap for active long-running tasks
     stale_turn_expiry_seconds: float = 90.0
+
+    # Long-Running Task Notifications & Zero-Content ntfy Wake Ping (v1.1.0)
+    notify_min_pc_turn_seconds: float = 30.0
+    notify_ack_timeout_seconds: float = 8.0
+    desk_presence_ttl_seconds: float = 43_200.0  # 12h mtime TTL for notification suppression only
+    notify_cooldown_seconds: float = 60.0
+    notify_daily_cap: int = 50
 
     # Payload Size & Fail-Closed Limits
     max_tool_input_bytes: int = 65_536
@@ -93,6 +101,10 @@ class HostConfig:
     @property
     def relay_config_path(self) -> Path:
         return self.home_dir / "relay.json"
+
+    @property
+    def notify_config_path(self) -> Path:
+        return self.home_dir / "notify.json"
 
     @property
     def desk_presence_path(self) -> Path:

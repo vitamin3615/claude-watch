@@ -250,6 +250,25 @@ Watch TTS is deliberately **speaker-first and concise** so a smartwatch doesn't 
 
 *Tip:* All four limits live on the **Host PC daemon** — you can adjust `max_sentences_per_turn` / `max_chars_per_turn` in `host/claude_watch/text_pipeline.py` (or the `Stop` fallback in `host/claude_watch/daemon.py`) and run `systemctl --user restart claude-watch.service` without rebuilding the Watch APK.
 
+### Long-Running Task Notifications (Option 1 + Optional Zero-Content `ntfy` Wake Ping)
+For multi-minute or multi-hour agent tasks:
+- **Under 5 minutes (Watch awake / wrist down):** The Watch screen turns off after 20 s to save OLED battery, while `PttForegroundService` (`MEDIA_PLAYBACK`, mic indicator cleared) keeps the E2EE link alive up to **5 minutes** so live speech, approval cards, and a DND-respecting `"Task complete"` notification arrive directly on your wrist.
+- **Over 5 minutes or Watch in Doze / offline (Optional 2-Minute `ntfy` Setup):** The Host waits up to 5 s for an end-to-end `notify_ack` from your Watch; if your Watch is asleep or offline, the Host sends a **strictly zero-content** HTTPS wake ping (`"Task complete — check Watch"`, `"Approval needed — check Watch"`, or `"Needs your attention — check Watch"` — **never** prompts, code, paths, repo names, or links) to your phone's `ntfy` app, which Samsung Galaxy Wearable mirrors straight to your Galaxy Watch over BLE with zero double-buzz.
+
+**One-time 2-minute setup (optional):**
+```bash
+# 1. Generate a private 128-bit random topic in ~/.claude-watch/notify.json (mode 0600, gitignored)
+.venv/bin/python3 host/scripts/setup_notify.py --init
+
+# 2. On your Android phone: install the free 'ntfy' app, tap '+', paste the topic, tap Subscribe.
+# 3. In Galaxy Wearable -> Watch settings -> Notifications -> App notifications -> turn ON 'ntfy'
+#    (and optionally enable 'Show alerts even when phone is in use').
+
+# 4. Verify end-to-end delivery (no daemon restart required):
+.venv/bin/python3 host/scripts/setup_notify.py --test
+```
+*(Behind a corporate CA / Zscaler? Prefix `--test` with `SSL_CERT_FILE=/path/to/ca-bundle.pem`. For a self-hosted or token-protected `ntfy` server, pass `--server https://... --prompt-token` — tokens are prompted securely and never logged or passed via argv. Genuine Claude Watch pings **never** contain clickable links or action buttons.)*
+
 ---
 
 ## Part 6 — Troubleshooting & Emergency Controls

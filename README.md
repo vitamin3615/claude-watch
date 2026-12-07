@@ -102,11 +102,10 @@ Requires JDK 21, Gradle 8.11.1 and Android SDK 35. `build_apks.ps1` defaults to 
 
 Sideload when Watch & PC share Wi-Fi (Watch: Developer Options → Wireless Debugging; turn it off after installing):
 ```powershell
-$adb = "$HOME\Android\Sdk\platform-tools\adb.exe"
-& $adb pair <WATCH_IP>:<PAIR_PORT>
-& $adb connect <WATCH_IP>:<DEBUG_PORT>
-& $adb -s <WATCH_IP>:<DEBUG_PORT> install -r android\wear\build\outputs\apk\debug\wear-debug.apk
+.\android\install_watch.ps1              # newest of the built APK and ~\Downloads\claude-watch*.apk
+.\android\install_watch.ps1 path\to.apk  # a specific APK
 ```
+The first run asks for the Watch's pairing address and code (Wireless Debugging → Pair new device); later runs find the Watch by mDNS. It installs with `install -r`, which keeps the Watch's host pairing; an APK signed with a different key fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` and would need an uninstall plus re-pairing.
 
 Interactive 60 fps browser preview of the animated Watch logo: open `preview/logo_motion_preview.html`.
 

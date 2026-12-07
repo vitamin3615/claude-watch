@@ -1,0 +1,51 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.type.watch" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/new_chat"
+        android:label="Claude Shortcuts"
+        android:theme="@android:style/Theme.NoDisplay">
+        <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
+        <activity
+            android:name=".OpenClaudeActivity"
+            android:excludeFromRecents="true"
+            android:exported="false" />
+        <activity-alias
+            android:name=".NewChat"
+            android:targetActivity=".OpenClaudeActivity"
+            android:exported="true"
+            android:icon="@drawable/new_chat"
+            android:label="Claude New Chat">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="destination" android:value="https://claude.ai/new" />
+        </activity-alias>
+        <activity-alias
+            android:name=".RecentChats"
+            android:targetActivity=".OpenClaudeActivity"
+            android:exported="true"
+            android:icon="@drawable/recent_chats"
+            android:label="Claude Chats">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="destination" android:value="https://claude.ai/recents" />
+        </activity-alias>
+        <activity-alias
+            android:name=".CodeSessions"
+            android:targetActivity=".OpenClaudeActivity"
+            android:exported="true"
+            android:icon="@drawable/code_sessions"
+            android:label="Claude Code">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="destination" android:value="https://claude.ai/code" />
+        </activity-alias>
+    </application>
+</manifest>

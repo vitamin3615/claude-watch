@@ -29,6 +29,13 @@ data class PendingPairingConfirmation(
     val awaitingHostConfirm: Boolean = false,
 )
 
+data class SessionConversation(
+    val transcript: String = "",
+    val reply: String = "",
+    val replyTurnId: String = "",
+    val replyLang: String = "en-US",
+)
+
 data class WatchUiState(
     val paired: Boolean = false,
     val connected: Boolean = false,
@@ -47,6 +54,7 @@ data class WatchUiState(
     val lastSessionsRev: Long = 0L,
     val startingSessionTitle: String = "",
     val sessionIdsByMode: Map<String, String> = emptyMap(),
+    val sessionConversations: Map<String, SessionConversation> = emptyMap(),
     val lastTranscript: String = "",
     val lastReply: String = "",
     val lastReplyTurnId: String = "",

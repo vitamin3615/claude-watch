@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from claude_watch.config import HostConfig
 from claude_watch.crypto import build_session_action_signing_bytes
+from claude_watch.daemon import BridgeDaemon, RegisteredSession
 from claude_watch.policy import Tier, evaluate_tool_call
-from claude_watch.sessions import list_recent_conversations
+from claude_watch.sessions import extract_last_exchange, list_recent_conversations
 
 
 def test_web_search_is_tier0_and_bash_remains_tier2(tmp_path: Path) -> None:
@@ -139,3 +141,79 @@ def test_list_recent_conversations_dedupes_forks_and_excludes_live(tmp_path: Pat
         dedupe=False,
     )
     assert len([e for e in raw if e.title == "Plasma VLDL figures"]) == 2
+
+
+def test_extract_last_exchange_unwraps_channel_redacts_and_handles_empty(tmp_path: Path) -> None:
+    proot = tmp_path / "projects"
+    pdir = proot / "-chat"
+    pdir.mkdir(parents=True)
+    sid = "44444444-1111-4111-8111-111111111111"
+    dummy_tok = "sk-" + "ant-api03-secretvalue1234567890"
+    lines = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Old question"}}),
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old answer"}]}}),
+        json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": f'<channel source="watch-channel" sender="w1" mode="chat">Check {dummy_tok} status</channel>',
+            },
+        }),
+        json.dumps({"type": "api-request-blob", "message": {"role": "assistant", "content": [{"type": "text", "text": "Ignore blob"}]}}),
+        json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}),
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": ">> All checks passed cleanly."}]}}),
+    ]
+    (pdir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    q, a = extract_last_exchange(sid, projects_root=proot)
+    assert "Check" in q and "status" in q
+    assert "sk-ant" not in q
+    assert "<channel" not in q
+    assert a == "All checks passed cleanly."
+
+    # Invalid / missing UUID returns empty cleanly (new/unknown session)
+    assert extract_last_exchange("not-a-uuid", projects_root=proot) == ("", "")
+    assert extract_last_exchange("55555555-1111-4111-8111-111111111111", projects_root=proot) == ("", "")
+
+
+def test_daemon_sessions_payload_isolates_per_session_last_exchange(tmp_path: Path) -> None:
+    import asyncio
+
+    cfg = HostConfig(home_dir=tmp_path / "cw-home", runtime_dir=tmp_path / "cw-run")
+    daemon = BridgeDaemon(cfg)
+    s1 = RegisteredSession(
+        session_id="cw-chat-1",
+        mode="chat",
+        worktree_root=tmp_path,
+        writer=None,  # type: ignore[arg-type]
+        title="Chat A",
+        last_transcript="How is the weather?",
+        last_reply="Sunny and 72 degrees.",
+        last_reply_lang="en-US",
+    )
+    s2 = RegisteredSession(
+        session_id="cw-chat-2",
+        mode="chat",
+        worktree_root=tmp_path,
+        writer=None,  # type: ignore[arg-type]
+        title="New Chat",
+    )
+    daemon.sessions = {"cw-chat-1": s1, "cw-chat-2": s2}
+    daemon.active_session_id = "cw-chat-2"
+
+    payload = asyncio.run(daemon._build_sessions_payload(include_history=False))
+    by_id = {item["session_id"]: item for item in payload["live"]}
+    assert by_id["cw-chat-1"]["last_transcript"] == "How is the weather?"
+    assert by_id["cw-chat-1"]["last_reply"] == "Sunny and 72 degrees."
+    # New/fresh session must carry empty conversation fields, never leaking Chat A's text!
+    assert by_id["cw-chat-2"]["last_transcript"] == ""
+    assert by_id["cw-chat-2"]["last_reply"] == ""
+
+    # Recording multi-chunk reply on s2 only updates s2 and replaces cleanly on new turn_id
+    daemon._record_session_reply(s2, "turn-1", [{"lang": "en-US", "text": "Hello"}])
+    daemon._record_session_reply(s2, "turn-1", [{"lang": "en-US", "text": "world."}])
+    assert s2.last_reply == "Hello world."
+    assert s1.last_reply == "Sunny and 72 degrees."
+    daemon._record_session_reply(s2, "turn-2", [{"lang": "zh-CN", "text": "你好"}])
+    assert s2.last_reply == "你好"
+    assert s2.last_reply_lang == "zh-CN"

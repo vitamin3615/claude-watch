@@ -67,6 +67,7 @@ from claude_watch.sessions import (
     MAX_BG_WATCH_SESSIONS,
     ManagedPtySession,
     cleanup_stale_bg_configs,
+    extract_last_exchange,
     list_recent_conversations,
     spawn_managed_watch_session,
 )
@@ -75,6 +76,7 @@ from claude_watch.store import AuditLogger, StateStore
 from claude_watch.text_pipeline import (
     MessageDisplayTracker,
     extract_first_sentences,
+    redact_secrets_for_speaker,
     split_bilingual_tts_chunks,
 )
 
@@ -223,6 +225,10 @@ class RegisteredSession:
     bg_cfg_dir: Path | None = None
     claude_session_id: str = ""
     last_activity: float = field(default_factory=time.monotonic)
+    last_transcript: str = ""
+    last_reply: str = ""
+    last_reply_turn_id: str = ""
+    last_reply_lang: str = "en-US"
 
 
 @dataclass
@@ -306,6 +312,7 @@ class BridgeDaemon:
         self.active_session_id: str = ""
         self._sessions_rev: int = 0
         self._expected_bg_sessions: dict[str, tuple[str, Path, str, str]] = {}
+        self._expected_bg_last_exchange: dict[str, tuple[str, str]] = {}
         self._managed_ptys: dict[str, ManagedPtySession] = {}
         self._auto_spawn_lock = asyncio.Lock()
         self._cancelled_turns: collections.deque[str] = collections.deque(maxlen=32)
@@ -454,6 +461,8 @@ class BridgeDaemon:
             chunks = split_bilingual_tts_chunks(text)
             if not chunks:
                 return
+            if sess is not None and not is_whisper:
+                self._record_session_reply(sess, active_tid, chunks)
             epoch = self._turn_epoch
             for idx, seg in enumerate(chunks):
                 self._tts_seq += 1
@@ -479,10 +488,32 @@ class BridgeDaemon:
             return
         # Local TTS mode (Piper / MockSpeechEngine — used for unit tests or optional LAN HD mode)
         if not is_whisper:
+            if sess is not None:
+                clean_reply = sanitize_display_text(redact_secrets_for_speaker(text), max_len=800).strip()
+                if clean_reply:
+                    self._record_session_reply(sess, active_tid, [{"lang": "en-US", "text": clean_reply}])
             try:
                 self._tts_queue.put_nowait((sid, text))
             except asyncio.QueueFull:
                 self.audit.log("tts_queue_full", {"session_id": sid})
+
+    @staticmethod
+    def _record_session_reply(sess: RegisteredSession, turn_id: str, chunks: list[dict[str, str]]) -> None:
+        parts = [str(seg.get("text", "")).strip() for seg in chunks if str(seg.get("text", "")).strip()]
+        if not parts:
+            return
+        joined = " ".join(parts)
+        lang = str(chunks[0].get("lang") or "en-US")
+        if turn_id and turn_id == sess.last_reply_turn_id and sess.last_reply:
+            if not sess.last_reply.endswith(joined):
+                combined = f"{sess.last_reply} {joined}"
+            else:
+                combined = sess.last_reply
+        else:
+            combined = joined
+            sess.last_reply_lang = lang
+        sess.last_reply = sanitize_display_text(combined, max_len=800)
+        sess.last_reply_turn_id = turn_id
 
     @staticmethod
     def _build_stt_context_prompt(worktree_root: Path) -> str:
@@ -743,6 +774,25 @@ class BridgeDaemon:
                     title = raw_title or bg_title or ("Chat" if mode == "chat" else project)
                     claude_sid = sanitize_display_text(str(msg.get("claude_session_id", "")), max_len=64).strip() or bg_claude_sid
 
+                    init_transcript = ""
+                    init_reply = ""
+                    init_reply_tid = ""
+                    init_reply_lang = "en-US"
+                    expected_exchange = self._expected_bg_last_exchange.pop(sid, None)
+                    if existing_sid_sess is not None and (existing_sid_sess.last_transcript or existing_sid_sess.last_reply):
+                        init_transcript = existing_sid_sess.last_transcript
+                        init_reply = existing_sid_sess.last_reply
+                        init_reply_tid = existing_sid_sess.last_reply_turn_id
+                        init_reply_lang = existing_sid_sess.last_reply_lang
+                    elif expected_exchange is not None:
+                        init_transcript, init_reply = expected_exchange
+                    elif claude_sid and not is_expected_bg:
+                        init_transcript, init_reply = await asyncio.to_thread(extract_last_exchange, claude_sid)
+                    if init_reply and init_reply_lang == "en-US":
+                        c_segs = split_bilingual_tts_chunks(init_reply)
+                        if c_segs:
+                            init_reply_lang = str(c_segs[0].get("lang") or "en-US")
+
                     sess = RegisteredSession(
                         session_id=sid,
                         mode=mode,
@@ -755,6 +805,10 @@ class BridgeDaemon:
                         bg_agent_id=bg_agent_id,
                         bg_cfg_dir=bg_cfg_dir,
                         claude_session_id=claude_sid,
+                        last_transcript=init_transcript,
+                        last_reply=init_reply,
+                        last_reply_turn_id=init_reply_tid,
+                        last_reply_lang=init_reply_lang,
                     )
                     self.sessions[sid] = sess
                     self.mode_to_session[mode] = sid
@@ -1481,6 +1535,9 @@ class BridgeDaemon:
                     "project": s.project or ("Chat" if s.mode == "chat" else s.worktree_root.name),
                     "state": state,
                     "is_bg": bool(s.bg_agent_id),
+                    "last_transcript": s.last_transcript,
+                    "last_reply": s.last_reply,
+                    "last_reply_lang": s.last_reply_lang,
                 }
             )
 
@@ -1561,6 +1618,7 @@ class BridgeDaemon:
             if not m.is_alive():
                 self._managed_ptys.pop(sid, None)
                 self._expected_bg_sessions.pop(sid, None)
+                self._expected_bg_last_exchange.pop(sid, None)
                 await asyncio.to_thread(m.stop)
         while len(self._managed_ptys) >= MAX_BG_WATCH_SESSIONS:
             busy_sids = set(self.pending_slots.keys())
@@ -1577,6 +1635,7 @@ class BridgeDaemon:
             )
             old_m = self._managed_ptys.pop(oldest_sid, None)
             self._expected_bg_sessions.pop(oldest_sid, None)
+            self._expected_bg_last_exchange.pop(oldest_sid, None)
             if old_m is not None:
                 await asyncio.to_thread(old_m.stop)
                 self.audit.log("managed_pty_evicted", {"session_id": oldest_sid})
@@ -1593,6 +1652,7 @@ class BridgeDaemon:
         if pre_sid in self.sessions:
             return
         self._expected_bg_sessions.pop(pre_sid, None)
+        self._expected_bg_last_exchange.pop(pre_sid, None)
         if self._managed_ptys.get(pre_sid) is managed:
             self._managed_ptys.pop(pre_sid, None)
         tail = sanitize_display_text(managed.last_output[-160:], max_len=160)
@@ -1608,6 +1668,7 @@ class BridgeDaemon:
             pre_cfg = self.config.runtime_dir / "bg_cfg" / pre_sid
             async with self._auto_spawn_lock:
                 self._expected_bg_sessions[pre_sid] = (pre_sid, pre_cfg, "New Chat", "")
+                self._expected_bg_last_exchange[pre_sid] = ("", "")
                 self.store.clear_stale_in_flight()
                 self.active_turn = None
                 try:
@@ -1627,6 +1688,7 @@ class BridgeDaemon:
                     self._spawn(self._watch_spawned_pty_startup(ws, pre_sid, managed, "new_chat"))
                 except Exception as exc:
                     self._expected_bg_sessions.pop(pre_sid, None)
+                    self._expected_bg_last_exchange.pop(pre_sid, None)
                     self.audit.log("bg_session_spawn_failed", {"action": "new_chat", "error": str(exc)})
                     await self._send_signed(ws, "error", {"code": f"spawn_failed:{str(exc)[:60]}"})
             return
@@ -1673,6 +1735,8 @@ class BridgeDaemon:
                     match.title,
                     "" if match.is_open_elsewhere else match.claude_session_id,
                 )
+                resumed_exchange = await asyncio.to_thread(extract_last_exchange, match.claude_session_id)
+                self._expected_bg_last_exchange[pre_sid] = resumed_exchange
                 self.store.clear_stale_in_flight()
                 self.active_turn = None
                 try:
@@ -1708,6 +1772,7 @@ class BridgeDaemon:
                     self._spawn(self._watch_spawned_pty_startup(ws, pre_sid, managed, "resume"))
                 except Exception as exc:
                     self._expected_bg_sessions.pop(pre_sid, None)
+                    self._expected_bg_last_exchange.pop(pre_sid, None)
                     self.audit.log("bg_session_spawn_failed", {"action": "resume", "error": str(exc)})
                     await self._send_signed(ws, "error", {"code": f"resume_failed:{str(exc)[:60]}"})
             return
@@ -2455,6 +2520,7 @@ class BridgeDaemon:
             await self._send_turn_reply(ws, "error", {"code": "shim_disconnected"})
             return
 
+        sess.last_transcript = sanitize_display_text(redact_secrets_for_speaker(transcript), max_len=240)
         self.audit.log(
             "ptt_accepted",
             {"session_id": sid, "mode": mode, "turn_id": turn_id, "seq": monotonic_seq, "opus_sha256": opus_hash[:16]},
@@ -2597,6 +2663,7 @@ class BridgeDaemon:
             await self._send_turn_reply(ws, "error", {"code": "shim_disconnected"})
             return
 
+        sess.last_transcript = sanitize_display_text(redact_secrets_for_speaker(text), max_len=240)
         self.audit.log("text_turn_accepted", {"session_id": sid, "mode": mode, "turn_id": turn_id, "seq": monotonic_seq})
         await self._send_turn_reply(
             ws,

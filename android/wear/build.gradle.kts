@@ -22,8 +22,8 @@ android {
         applicationId = "com.claudewatch.watch"
         minSdk = 30
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.0"
+        versionCode = 11
+        versionName = "1.0.1"
         buildConfigField("String", "DEFAULT_RELAY_URL", escapeBuildConfig(localPairProps.getProperty("relay_url", "")))
         buildConfigField("String", "DEFAULT_RELAY_GATE_KEY", escapeBuildConfig(localPairProps.getProperty("relay_gate_key", "")))
     }

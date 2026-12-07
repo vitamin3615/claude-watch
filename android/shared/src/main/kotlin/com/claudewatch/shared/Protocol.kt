@@ -33,6 +33,9 @@ data class LiveSessionInfo(
     val project: String = "",
     val state: String = "idle",
     @SerialName("is_bg") val isBg: Boolean = false,
+    @SerialName("last_transcript") val lastTranscript: String = "",
+    @SerialName("last_reply") val lastReply: String = "",
+    @SerialName("last_reply_lang") val lastReplyLang: String = "en-US",
 )
 
 @Serializable

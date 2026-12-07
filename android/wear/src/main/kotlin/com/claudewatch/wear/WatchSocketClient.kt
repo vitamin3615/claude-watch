@@ -174,6 +174,49 @@ class WatchSocketClient private constructor(private val appContext: Context) {
     }
 
     fun sendSessionAction(action: String, targetId: String, mode: String) {
+        // Immediately stop stale audio and clear/swap the visible conversation box so text from a previous
+        // session never leaks across `+ New Chat`, `resume`, or `select` transitions!
+        tts.bargeInStop()
+        WatchStateStore.update { s ->
+            when (action) {
+                "new_chat", "resume" -> s.copy(
+                    status = "Idle",
+                    startingSessionTitle = if (action == "new_chat") "New Chat" else "Resuming…",
+                    lastTranscript = "",
+                    lastReply = "",
+                    lastReplyTurnId = "",
+                    lastReplyLang = "en-US",
+                    liveToolWhisper = "",
+                    lastError = "",
+                )
+                "select" -> {
+                    val liveObj = s.liveSessions.firstOrNull { it.sessionId == targetId }
+                    val conv = s.sessionConversations[targetId]
+                        ?: liveObj?.let {
+                            SessionConversation(
+                                transcript = it.lastTranscript,
+                                reply = it.lastReply,
+                                replyTurnId = "",
+                                replyLang = it.lastReplyLang.ifBlank { "en-US" },
+                            )
+                        }
+                        ?: SessionConversation()
+                    s.copy(
+                        activeSessionId = targetId,
+                        mode = liveObj?.mode ?: mode.ifBlank { s.mode },
+                        status = if (s.pendingCard != null) s.status else "Idle",
+                        startingSessionTitle = "",
+                        lastTranscript = conv.transcript,
+                        lastReply = conv.reply,
+                        lastReplyTurnId = conv.replyTurnId,
+                        lastReplyLang = conv.replyLang.ifBlank { "en-US" },
+                        liveToolWhisper = "",
+                        lastError = "",
+                    )
+                }
+                else -> s
+            }
+        }
         scope.launch(Dispatchers.IO) {
             val sentOk = runCatching {
                 synchronized(signedTxLock) {
@@ -471,6 +514,40 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 s.lastError.contains("session offline", ignoreCase = true) ||
                     s.lastError.contains("session_offline", ignoreCase = true)
                 )
+            val nextConvs = buildMap<String, SessionConversation> {
+                // Keep cached turns only for still-live sessions, hydrating from Host snapshot cleanly.
+                for (item in newLive) {
+                    val existing = s.sessionConversations[item.sessionId]
+                    val hostHasText = item.lastTranscript.isNotBlank() || item.lastReply.isNotBlank()
+                    val activelyStreamingThis = item.sessionId == s.activeSessionId &&
+                        s.status in setOf("Thinking", "Speaking", "Working") &&
+                        existing != null &&
+                        (existing.transcript.isNotBlank() || existing.reply.isNotBlank())
+                    val resolvedConv = when {
+                        activelyStreamingThis -> existing
+                        hostHasText -> SessionConversation(
+                            transcript = item.lastTranscript,
+                            reply = item.lastReply,
+                            replyTurnId = if (existing?.reply == item.lastReply) existing.replyTurnId else "",
+                            replyLang = item.lastReplyLang.ifBlank { "en-US" },
+                        )
+                        existing != null && !resetRev -> existing
+                        else -> SessionConversation()
+                    }
+                    put(item.sessionId, resolvedConv)
+                }
+            }
+            val switchedSession = resolvedActive != s.activeSessionId
+            val finishedStarting = s.startingSessionTitle.isNotBlank() && activeObj != null
+            val activeIdle = s.status !in setOf("Thinking", "Speaking", "Working")
+            val activeConv = if (resolvedActive.isNotBlank()) {
+                nextConvs[resolvedActive] ?: SessionConversation()
+            } else {
+                SessionConversation()
+            }
+            val shouldApplyActiveConv = switchedSession || finishedStarting || resetRev || resolvedActive.isBlank() ||
+                (s.lastTranscript.isBlank() && s.lastReply.isBlank()) ||
+                (activeIdle && (activeConv.transcript.isNotBlank() || activeConv.reply.isNotBlank()))
             s.copy(
                 activeSessionId = resolvedActive,
                 mode = nextMode,
@@ -479,6 +556,12 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 lastSessionsRev = if (rev > 0L) rev else if (resetRev) 0L else s.lastSessionsRev,
                 startingSessionTitle = if (activeObj != null) "" else s.startingSessionTitle,
                 sessionIdsByMode = updatedMap,
+                sessionConversations = nextConvs,
+                lastTranscript = if (shouldApplyActiveConv) activeConv.transcript else s.lastTranscript,
+                lastReply = if (shouldApplyActiveConv) activeConv.reply else s.lastReply,
+                lastReplyTurnId = if (shouldApplyActiveConv) activeConv.replyTurnId else s.lastReplyTurnId,
+                lastReplyLang = if (shouldApplyActiveConv) activeConv.replyLang.ifBlank { "en-US" } else s.lastReplyLang,
+                liveToolWhisper = if (switchedSession || finishedStarting || resolvedActive.isBlank()) "" else s.liveToolWhisper,
                 lastError = if (clearOfflineErr) "" else s.lastError,
             )
         }
@@ -1101,14 +1184,21 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     val updatedMap = if (sid.isNotBlank() && msgMode in VALID_MODES) {
                         s.sessionIdsByMode + (msgMode to sid)
                     } else s.sessionIdsByMode
+                    val targetSid = sid.ifBlank { s.activeSessionId() }
+                    val isForActive = targetSid.isBlank() || targetSid == s.activeSessionId()
+                    val prevConv = s.sessionConversations[targetSid] ?: SessionConversation()
+                    val updatedConvs = if (targetSid.isNotBlank()) {
+                        s.sessionConversations + (targetSid to prevConv.copy(transcript = transcript))
+                    } else s.sessionConversations
                     val modeMode = if (s.conversationMode) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_PLAYBACK
                     PttForegroundService.extendIfRunning(appContext, modeMode)
                     s.copy(
-                        status = "Thinking",
+                        status = if (isForActive) "Thinking" else s.status,
                         sessionIdsByMode = updatedMap,
-                        lastTranscript = transcript,
-                        liveToolWhisper = "",
-                        lastError = "",
+                        sessionConversations = updatedConvs,
+                        lastTranscript = if (isForActive) transcript else s.lastTranscript,
+                        liveToolWhisper = if (isForActive) "" else s.liveToolWhisper,
+                        lastError = if (isForActive) "" else s.lastError,
                     )
                 }
             }
@@ -1123,38 +1213,62 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 val msgMode = body["mode"]?.jsonPrimitive?.contentOrNull ?: ""
 
                 val snapBefore = WatchStateStore.state.value
-                val fgsMode = if (snapBefore.conversationMode) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_PLAYBACK
-                PttForegroundService.extendIfRunning(appContext, fgsMode)
+                val activeBefore = snapBefore.activeSessionId()
+                val shouldSpeak = sid.isBlank() || activeBefore.isBlank() || sid == activeBefore
+                if (shouldSpeak) {
+                    val fgsMode = if (snapBefore.conversationMode) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_PLAYBACK
+                    PttForegroundService.extendIfRunning(appContext, fgsMode)
+                }
 
                 WatchStateStore.update { s ->
                     val updatedMap = if (sid.isNotBlank() && msgMode in VALID_MODES) {
                         s.sessionIdsByMode + (msgMode to sid)
                     } else s.sessionIdsByMode
+                    val curActive = s.activeSessionId()
+                    val targetSid = sid.ifBlank { curActive }
+                    val isForActive = targetSid.isBlank() || curActive.isBlank() || targetSid == curActive
                     if (isWhisper) {
                         s.copy(
                             sessionIdsByMode = updatedMap,
-                            liveToolWhisper = text.ifBlank { s.liveToolWhisper },
+                            liveToolWhisper = if (isForActive) text.ifBlank { s.liveToolWhisper } else s.liveToolWhisper,
                         )
                     } else {
+                        val prevConv = s.sessionConversations[targetSid] ?: SessionConversation(
+                            transcript = if (isForActive) s.lastTranscript else "",
+                            reply = if (isForActive) s.lastReply else "",
+                            replyTurnId = if (isForActive) s.lastReplyTurnId else "",
+                            replyLang = if (isForActive) s.lastReplyLang else "en-US",
+                        )
                         val nextReply = if (text.isBlank()) {
-                            s.lastReply
-                        } else if (turnId.isNotBlank() && turnId == s.lastReplyTurnId && s.lastReply.isNotBlank()) {
-                            if (s.lastReply.endsWith(text)) s.lastReply else "${s.lastReply} $text"
+                            prevConv.reply
+                        } else if (turnId.isNotBlank() && turnId == prevConv.replyTurnId && prevConv.reply.isNotBlank()) {
+                            if (prevConv.reply.endsWith(text)) prevConv.reply else "${prevConv.reply} $text"
                         } else {
                             text
                         }
+                        val nextTurnId = if (turnId.isNotBlank()) turnId else ""
+                        val updatedConvs = if (targetSid.isNotBlank()) {
+                            s.sessionConversations + (
+                                targetSid to prevConv.copy(
+                                    reply = nextReply,
+                                    replyTurnId = nextTurnId,
+                                    replyLang = lang,
+                                )
+                            )
+                        } else s.sessionConversations
                         s.copy(
-                            status = if (s.pendingCard != null) s.status else if (s.muted) "Idle" else "Speaking",
+                            status = if (!isForActive) s.status else if (s.pendingCard != null) s.status else if (s.muted) "Idle" else "Speaking",
                             sessionIdsByMode = updatedMap,
-                            lastReply = nextReply,
-                            lastReplyTurnId = if (turnId.isNotBlank()) turnId else "",
-                            lastReplyLang = lang,
-                            liveToolWhisper = "",
-                            lastError = "",
+                            sessionConversations = updatedConvs,
+                            lastReply = if (isForActive) nextReply else s.lastReply,
+                            lastReplyTurnId = if (isForActive) nextTurnId else s.lastReplyTurnId,
+                            lastReplyLang = if (isForActive) lang else s.lastReplyLang,
+                            liveToolWhisper = if (isForActive) "" else s.liveToolWhisper,
+                            lastError = if (isForActive) "" else s.lastError,
                         )
                     }
                 }
-                if (text.isNotBlank()) {
+                if (text.isNotBlank() && shouldSpeak) {
                     tts.enqueueChunk(
                         turnId = turnId,
                         turnEpoch = turnEpoch,
@@ -1170,7 +1284,19 @@ class WatchSocketClient private constructor(private val appContext: Context) {
             }
             "session_starting" -> {
                 val title = body["title"]?.jsonPrimitive?.contentOrNull ?: "Starting..."
-                WatchStateStore.update { it.copy(startingSessionTitle = title, lastError = "") }
+                tts.bargeInStop()
+                WatchStateStore.update {
+                    it.copy(
+                        status = "Idle",
+                        startingSessionTitle = title,
+                        lastTranscript = "",
+                        lastReply = "",
+                        lastReplyTurnId = "",
+                        lastReplyLang = "en-US",
+                        liveToolWhisper = "",
+                        lastError = "",
+                    )
+                }
             }
             "approval_card" -> {
                 val card = runCatching {
@@ -1237,12 +1363,20 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     val updatedMap = if (sid.isNotBlank() && msgMode in VALID_MODES) {
                         s.sessionIdsByMode + (msgMode to sid)
                     } else s.sessionIdsByMode
+                    val curActive = s.activeSessionId()
+                    val targetSid = sid.ifBlank { curActive }
+                    val isForActive = targetSid.isBlank() || curActive.isBlank() || targetSid == curActive
+                    val prevConv = s.sessionConversations[targetSid] ?: SessionConversation()
+                    val updatedConvs = if (targetSid.isNotBlank() && text.isNotBlank()) {
+                        s.sessionConversations + (targetSid to prevConv.copy(reply = text, replyTurnId = ""))
+                    } else s.sessionConversations
                     s.copy(
-                        status = if (s.pendingCard != null) s.status else "Speaking",
+                        status = if (!isForActive) s.status else if (s.pendingCard != null) s.status else "Speaking",
                         sessionIdsByMode = updatedMap,
-                        lastReply = text.ifBlank { s.lastReply },
-                        lastReplyTurnId = "",
-                        liveToolWhisper = "",
+                        sessionConversations = updatedConvs,
+                        lastReply = if (isForActive) text.ifBlank { s.lastReply } else s.lastReply,
+                        lastReplyTurnId = if (isForActive) "" else s.lastReplyTurnId,
+                        liveToolWhisper = if (isForActive) "" else s.liveToolWhisper,
                     )
                 }
                 vibrateShort()
@@ -1274,18 +1408,27 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     val updatedMap = if (sid.isNotBlank() && msgMode in VALID_MODES) {
                         s.sessionIdsByMode + (msgMode to sid)
                     } else s.sessionIdsByMode
+                    val curActive = s.activeSessionId()
+                    val targetSid = sid.ifBlank { curActive }
+                    val isForActive = targetSid.isBlank() || curActive.isBlank() || targetSid == curActive
                     val nextStatus = when {
+                        !isForActive -> s.status
                         s.pendingCard != null -> s.status
                         st.equals("idle", ignoreCase = true) && tts.isSpeaking() -> "Speaking"
                         else -> st.replaceFirstChar(Char::uppercase)
                     }
                     val updateReply = st == "notification" && summary.isNotBlank()
+                    val updatedConvs = if (updateReply && targetSid.isNotBlank()) {
+                        val prevConv = s.sessionConversations[targetSid] ?: SessionConversation()
+                        s.sessionConversations + (targetSid to prevConv.copy(reply = summary, replyTurnId = ""))
+                    } else s.sessionConversations
                     s.copy(
                         status = nextStatus,
                         sessionIdsByMode = updatedMap,
-                        liveToolWhisper = if (st.equals("idle", ignoreCase = true)) "" else s.liveToolWhisper,
-                        lastReply = if (updateReply) summary else s.lastReply,
-                        lastReplyTurnId = if (updateReply) "" else s.lastReplyTurnId,
+                        sessionConversations = updatedConvs,
+                        liveToolWhisper = if (isForActive && st.equals("idle", ignoreCase = true)) "" else s.liveToolWhisper,
+                        lastReply = if (isForActive && updateReply) summary else s.lastReply,
+                        lastReplyTurnId = if (isForActive && updateReply) "" else s.lastReplyTurnId,
                     )
                 }
                 if (st.equals("idle", ignoreCase = true)) {

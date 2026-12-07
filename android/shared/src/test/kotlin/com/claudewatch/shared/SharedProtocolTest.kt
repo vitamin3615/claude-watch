@@ -200,4 +200,23 @@ class SharedProtocolTest {
             String(sessBytes, java.nio.charset.StandardCharsets.UTF_8),
         )
     }
+
+    @Test
+    fun liveSessionInfoDecodesPerSessionConversationWithDefaults() {
+        val withConv = ProtocolCrypto.json.decodeFromString(
+            LiveSessionInfo.serializer(),
+            """{"session_id":"cw-1","mode":"chat","title":"Weather","last_transcript":"Weather?","last_reply":"Sunny","last_reply_lang":"en-US"}""",
+        )
+        assertEquals("Weather?", withConv.lastTranscript)
+        assertEquals("Sunny", withConv.lastReply)
+        assertEquals("en-US", withConv.lastReplyLang)
+
+        val legacy = ProtocolCrypto.json.decodeFromString(
+            LiveSessionInfo.serializer(),
+            """{"session_id":"cw-2","mode":"chat","title":"New Chat"}""",
+        )
+        assertEquals("", legacy.lastTranscript)
+        assertEquals("", legacy.lastReply)
+        assertEquals("en-US", legacy.lastReplyLang)
+    }
 }

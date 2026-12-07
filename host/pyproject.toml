@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-watch-host"
-version = "1.0.0"
+version = "1.0.1"
 description = "Out-of-sandbox host bridge, deterministic policy engine, MCP channel shim, and private local speech pipeline for Samsung Galaxy Watch + Claude Code."
 requires-python = ">=3.11"
 dependencies = [

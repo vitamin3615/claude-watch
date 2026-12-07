@@ -407,6 +407,112 @@ def _parse_session_jsonl(path: Path) -> tuple[str, str, bool]:
     return state["cwd"], best_title, is_real
 
 
+_CHANNEL_TAG_RE = re.compile(r"<channel\b[^>]*>(.*?)</channel>", re.DOTALL | re.IGNORECASE)
+_META_TAG_RE = re.compile(r"<(?:system-reminder|local-command-[a-z-]+|command-name|command-message|command-args)\b[^>]*>.*?</(?:system-reminder|local-command-[a-z-]+|command-name|command-message|command-args)>", re.DOTALL | re.IGNORECASE)
+_SPOKEN_PREFIX_RE = re.compile(r"(?m)^>>\s+")
+
+
+def _clean_exchange_text(raw: str, *, max_len: int, strip_spoken_prefix: bool = False) -> str:
+    text = raw or ""
+    if strip_spoken_prefix:
+        text = _SPOKEN_PREFIX_RE.sub("", text)
+    text = _META_TAG_RE.sub(" ", text)
+    text = redact_secrets_for_speaker(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = "".join(ch for ch in text if ord(ch) >= 0x20)
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _extract_user_message_text(content: Any) -> str:
+    raw = ""
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        raw = "\n".join(parts)
+    if not raw.strip():
+        return ""
+    m = _CHANNEL_TAG_RE.search(raw)
+    if m:
+        raw = m.group(1)
+    return _clean_exchange_text(raw, max_len=240)
+
+
+def _extract_assistant_message_text(content: Any) -> str:
+    raw = ""
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        raw = "\n".join(parts)
+    if not raw.strip():
+        return ""
+    return _clean_exchange_text(raw, max_len=800, strip_spoken_prefix=True)
+
+
+def extract_last_exchange(
+    claude_session_id: str,
+    *,
+    projects_root: Path | None = None,
+) -> tuple[str, str]:
+    """Extract the redacted last (user_transcript, assistant_reply) from a specific session JSONL tail."""
+    sid = (claude_session_id or "").strip()
+    if not UUID_RE.match(sid):
+        return "", ""
+    proot = projects_root or (Path.home() / ".claude" / "projects")
+    if not proot.is_dir():
+        return "", ""
+    matches = list(proot.glob(f"*/{sid}.jsonl"))
+    if not matches:
+        return "", ""
+    path = max(matches, key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
+    try:
+        with path.open("rb") as f:
+            st_size = os.fstat(f.fileno()).st_size
+            if st_size <= 256 * 1024:
+                lines = f.read().decode("utf-8", errors="ignore").splitlines()
+            else:
+                f.seek(max(0, st_size - 256 * 1024))
+                tail = f.read().decode("utf-8", errors="ignore").splitlines()
+                lines = tail[1:] if len(tail) > 1 else tail
+    except OSError:
+        return "", ""
+
+    last_user = ""
+    last_assistant = ""
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("isMeta"):
+            continue
+        typ = obj.get("type")
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        if typ == "user":
+            txt = _extract_user_message_text(msg.get("content"))
+            if txt:
+                last_user = txt
+                last_assistant = ""
+        elif typ == "assistant":
+            txt = _extract_assistant_message_text(msg.get("content"))
+            if txt:
+                last_assistant = txt
+    return last_user, last_assistant
+
+
 def list_recent_conversations(
     *,
     limit: int = 8,

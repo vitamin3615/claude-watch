@@ -282,7 +282,7 @@ def main() -> None:
                                 "tools": {},
                                 "experimental": experimental_caps,
                             },
-                            "serverInfo": {"name": "watch-channel", "version": "1.0.0"},
+                            "serverInfo": {"name": "watch-channel", "version": "1.0.1"},
                             "instructions": instructions,
                         },
                     }

@@ -233,7 +233,22 @@ You only need to do this **once**. From then on, Claude Watch reconnects automat
 - **Response Text Card:** Streams Claude's reply live on the home screen — tap to open the full **Response Reader** (scroll with rotating bezel or finger, with **Replay** and **Reply** buttons).
 - **Bottom Dock:**
   - **Live:** Hands-free continuous conversation mode (auto-sends on speech pause, waits for echo decay, silent haptic cue, then re-listens automatically).
-  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (`v1.0.0 (#10)`).
+  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (e.g., `v1.0.1 (#11)`).
+
+### Why Watch Voice Speaks Only Part of the Full CLI / Web Reply
+Watch TTS is deliberately **speaker-first and concise** so a smartwatch doesn't read pages of markdown, tables, or code diffs aloud. Four Host-side rules control what gets spoken while the full reply stays in your PC terminal / web session:
+
+1. **`>> ` spoken-summary prefix (`host/claude_watch/mcp_shim.py`, `host/claude_watch/text_pipeline.py`):**
+   - For Watch-originated turns, the MCP channel instructs Claude to begin with **1–2 plain spoken sentences prefixed with `>> `**, placing detailed notes or code below them.
+   - In **Code mode**, only `>> ` lines are streamed to Watch TTS. In **Chat mode**, unprefixed prose lines are also spoken up to the per-turn budget below.
+2. **Per-turn streaming budget (`MessageDisplayTracker` in `host/claude_watch/text_pipeline.py`):**
+   - Live streaming caps spoken output at **4 sentences** and **560 characters per turn** (`240` characters per individual sentence). Any prose beyond that remains in the CLI/web chatbox.
+3. **`Stop`-hook fallback cap (`_handle_hook_stop` in `host/claude_watch/daemon.py`):**
+   - If nothing was streamed during the turn, the fallback speaks at most the first **2 sentences / 300 characters**.
+4. **Code-fence, URL & duplicate-reply filtering (`host/claude_watch/text_pipeline.py`):**
+   - Fenced code blocks (` ``` `) are skipped, URLs are shortened to `"link"`, secrets are redacted to `[redacted]`, and if Claude calls the concise `reply` tool, further streaming chunks for that turn are suppressed to prevent duplicate speech.
+
+*Tip:* All four limits live on the **Host PC daemon** — you can adjust `max_sentences_per_turn` / `max_chars_per_turn` in `host/claude_watch/text_pipeline.py` (or the `Stop` fallback in `host/claude_watch/daemon.py`) and run `systemctl --user restart claude-watch.service` without rebuilding the Watch APK.
 
 ---
 

@@ -2226,6 +2226,34 @@ class BridgeDaemon:
                     await self._send_delete_error(ws, "session_protected")
                     return
 
+                # Fail closed BEFORE terminating a healthy live session if claude_sid is invalid or agents check fails!
+                if claude_sid:
+                    if not is_canonical_uuid(claude_sid):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "non_canonical_uuid"})
+                        await self._send_delete_error(ws, "session_protected")
+                        return
+                    if any(s.claude_session_id == claude_sid and s.session_id != live_sid for s in self.sessions.values()):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "open_in_other_live_session"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+                    pre_agents, pre_agents_ok = await asyncio.to_thread(query_claude_agents_checked, 0.0)
+                    if not pre_agents_ok:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "agents_check_failed"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+                    pre_other_open = any(
+                        str(a.get("sessionId", "")) == claude_sid
+                        and a.get("status") != "stopped"
+                        and not (isinstance(a.get("pid"), int) and a["pid"] in own_pids)
+                        for a in pre_agents
+                    )
+                    if pre_other_open or await asyncio.to_thread(
+                        is_uuid_in_other_proc_cmdline, claude_sid, exclude_pids=own_pids
+                    ):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "open_elsewhere"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+
                 deleting_tokens = {tok for tok in (target_id, live_sid, claude_sid) if tok}
                 async with self._get_session_lock(live_sid):
                     self._deleting_ids.update(deleting_tokens)

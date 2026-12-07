@@ -217,3 +217,74 @@ def test_daemon_sessions_payload_isolates_per_session_last_exchange(tmp_path: Pa
     daemon._record_session_reply(s2, "turn-2", [{"lang": "zh-CN", "text": "你好"}])
     assert s2.last_reply == "你好"
     assert s2.last_reply_lang == "zh-CN"
+
+
+def test_query_claude_agents_uses_existing_cwd_and_python_resolver_fails_fast(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import sys
+    import pytest
+    from claude_watch import sessions as sess_mod
+
+    seen_cwd: list[str | None] = []
+
+    def fake_check_output(cmd, **kwargs):
+        seen_cwd.append(kwargs.get("cwd"))
+        return "[]"
+
+    monkeypatch.setattr(sess_mod.subprocess, "check_output", fake_check_output)
+    sess_mod.invalidate_agents_cache()
+    agents, ok = sess_mod.query_claude_agents_checked(0.0)
+    assert ok is True
+    assert agents == []
+    assert len(seen_cwd) == 1
+    assert seen_cwd[0] is not None and os.path.isdir(seen_cwd[0])
+
+    # Simulate a deleted venv/repo while the daemon is still running in memory:
+    # _resolve_watch_python_bin must fail fast instead of falling back to a broken system python3!
+    missing_host = tmp_path / "deleted-repo" / "host"
+    monkeypatch.delenv("CLAUDE_WATCH_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "deleted-repo" / ".venv" / "bin" / "python3"))
+    monkeypatch.setattr(sess_mod, "_python_can_import_watch_shim", lambda _p: False)
+    with pytest.raises(RuntimeError, match="venv missing"):
+        sess_mod._resolve_watch_python_bin(missing_host)
+
+
+def test_list_recent_conversations_dedupe_preserves_path_on_open_override(tmp_path: Path) -> None:
+    import os
+
+    chat_dir = tmp_path / "chat-empty"
+    trusted_repo = tmp_path / "DailyUse"
+    chat_dir.mkdir()
+    trusted_repo.mkdir()
+    proot = tmp_path / "projects"
+    p_trusted = proot / "-trusted"
+    p_trusted.mkdir(parents=True)
+
+    def write_jsonl(sid: str, title: str, mtime: float) -> Path:
+        lines = [
+            json.dumps({"type": "user", "cwd": str(trusted_repo), "message": {"role": "user", "content": "q" * 18_000}}),
+            json.dumps({"type": "assistant", "cwd": str(trusted_repo), "message": {"role": "assistant", "content": "a"}}),
+            json.dumps({"type": "ai-title", "aiTitle": title, "sessionId": sid}),
+        ]
+        p = p_trusted / f"{sid}.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(p, (mtime, mtime))
+        return p
+
+    sid_open = "11111111-aaaa-4111-8111-111111111111"
+    sid_newer_fork = "22222222-bbbb-4111-8111-111111111111"
+    p_open = write_jsonl(sid_open, "Google Calendar access", 1_700_000_000.0)
+    write_jsonl(sid_newer_fork, "Google Calendar access", 1_700_000_100.0)
+
+    deduped = list_recent_conversations(
+        limit=10,
+        chat_dir=chat_dir,
+        projects_root=proot,
+        trusted_paths={str(trusted_repo.resolve())},
+        agents=[{"sessionId": sid_open, "status": "idle"}],
+        dedupe=True,
+    )
+    assert len(deduped) == 1
+    assert deduped[0].claude_session_id == sid_open
+    assert deduped[0].is_open_elsewhere is True
+    assert deduped[0].path == p_open

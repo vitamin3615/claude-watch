@@ -303,6 +303,69 @@ def is_path_trusted(
     return False
 
 
+def _safe_subprocess_cwd() -> str:
+    """Return a guaranteed-existing directory so subprocesses never fail if the daemon's cwd was deleted."""
+    try:
+        home = Path.home()
+        if home.is_dir():
+            return str(home)
+    except OSError:
+        pass
+    return "/"
+
+
+def _python_can_import_watch_shim(python_bin: str) -> bool:
+    if not python_bin or not os.path.isfile(python_bin) or not os.access(python_bin, os.X_OK):
+        return False
+    try:
+        res = subprocess.run(
+            [python_bin, "-I", "-c", "import claude_watch.mcp_shim"],
+            cwd=_safe_subprocess_cwd(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_watch_python_bin(host_dir: Path) -> str:
+    """Resolve a Python interpreter on disk that can run `python3 -I -m claude_watch.mcp_shim`."""
+    env_py = (os.environ.get("CLAUDE_WATCH_PYTHON") or "").strip()
+    shim_file = host_dir / "claude_watch" / "mcp_shim.py"
+    # Fast path (zero subprocess overhead): active interpreter and package files are intact on disk
+    if (
+        not env_py
+        and sys.executable
+        and os.path.isfile(sys.executable)
+        and os.access(sys.executable, os.X_OK)
+        and Path(__file__).is_file()
+        and shim_file.is_file()
+    ):
+        return sys.executable
+
+    candidates: list[str] = []
+    if env_py:
+        candidates.append(env_py)
+    if sys.executable:
+        candidates.append(sys.executable)
+    candidates.append(str(host_dir.parent / ".venv" / "bin" / "python3"))
+    which_py = shutil.which("python3")
+    if which_py:
+        candidates.append(which_py)
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        if _python_can_import_watch_shim(cand):
+            return cand
+
+    raise RuntimeError("claude-watch venv missing — restore repo & restart daemon")
+
+
 def query_claude_agents_checked(max_age_s: float = 5.0) -> tuple[list[dict[str, Any]], bool]:
     """Query `claude agents --json` with short TTL cache; returns (agents, ok)."""
     global _AGENTS_CACHE_TS, _AGENTS_CACHE_DATA, _AGENTS_CACHE_OK
@@ -313,6 +376,7 @@ def query_claude_agents_checked(max_age_s: float = 5.0) -> tuple[list[dict[str, 
     try:
         out = subprocess.check_output(
             ["claude", "agents", "--json"],
+            cwd=_safe_subprocess_cwd(),
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=3.0,
@@ -1010,6 +1074,7 @@ def list_recent_conversations(
                         mtime=max(prev.mtime, entry.mtime),
                         age_label=prev.age_label,
                         is_open_elsewhere=True,
+                        path=entry.path,
                     )
                 elif is_open:
                     prev.is_open_elsewhere = True
@@ -1228,12 +1293,7 @@ def spawn_managed_watch_session(
         raise ValueError("Invalid claude session UUID")
 
     host_dir = Path(__file__).resolve().parents[1]
-    venv_py = host_dir.parent / ".venv" / "bin" / "python3"
-    python_bin = (
-        os.environ.get("CLAUDE_WATCH_PYTHON")
-        or (sys.executable if sys.executable and os.path.isfile(sys.executable) else "")
-        or (str(venv_py) if venv_py.is_file() else shutil.which("python3") or "python3")
-    )
+    python_bin = _resolve_watch_python_bin(host_dir)
     md_helper = str(host_dir / "scripts" / "cw_md_hook")
 
     short_tag = uuid.uuid4().hex[:8]

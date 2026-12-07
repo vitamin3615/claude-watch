@@ -919,3 +919,65 @@ def test_prune_trash_skips_symlinks_and_unrecognized_names(tmp_path: Path) -> No
     assert os.path.islink(sym_slot)
     assert (outside / "important.txt").read_text(encoding="utf-8") == "precious"
     assert (custom_dir / "note.txt").exists()
+
+
+# --- 18. Live bg delete refuses BEFORE killing the managed PTY if agents check fails ---
+
+def test_delete_live_bg_refuses_before_stopping_when_agents_check_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon, ws, watch_keys, _fake_home, trusted_repo = _make_daemon_with_watch(tmp_path, monkeypatch)
+    watch_sid = "cw-keepalive"
+    claude_sid = "cccccccc-dddd-4eee-8fff-111111111111"
+
+    proc = FakeProc(pid=88991)
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    managed = ManagedPtySession(
+        watch_session_id=watch_sid,
+        mode="chat",
+        title="Healthy Chat",
+        cwd=str(trusted_repo),
+        proc=proc,  # type: ignore[arg-type]
+        master_fd=r_fd,
+        cfg_dir=tmp_path / "cfg_keep",
+        claude_session_id=claude_sid,
+    )
+    stop_called = False
+
+    def fail_if_stopped() -> None:
+        nonlocal stop_called
+        stop_called = True
+
+    managed.stop = fail_if_stopped  # type: ignore[method-assign]
+    monkeypatch.setattr("claude_watch.daemon.query_claude_agents_checked", lambda max_age_s=0.0: ([], False))
+
+    async def run() -> None:
+        daemon.sessions[watch_sid] = RegisteredSession(
+            session_id=watch_sid,
+            mode="chat",
+            worktree_root=trusted_repo,
+            writer=FakeWriter(),  # type: ignore[arg-type]
+            title="Healthy Chat",
+            bg_agent_id=watch_sid,
+            claude_session_id=claude_sid,
+        )
+        daemon._managed_ptys[watch_sid] = managed
+        daemon.active_session_id = watch_sid
+
+        await daemon._handle_session_action(ws, _signed_action_msg(watch_keys, action="delete", target_id=watch_sid, seq=1))
+        await _drain_bg(daemon)
+
+        assert any(m["type"] == "error" and m["code"] == "session_open_elsewhere" for m in ws.sent)
+        assert stop_called is False
+        assert watch_sid in daemon.sessions
+        assert watch_sid in daemon._managed_ptys
+        assert proc.poll() is None
+
+    try:
+        asyncio.run(run())
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass

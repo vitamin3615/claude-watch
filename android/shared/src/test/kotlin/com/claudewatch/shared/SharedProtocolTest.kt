@@ -199,6 +199,32 @@ class SharedProtocolTest {
             "claude-watch-v2|session|resume|0980b192-b0fa-41ac-8140-8e488dd20073|chat|7|1796574400",
             String(sessBytes, java.nio.charset.StandardCharsets.UTF_8),
         )
+
+        val delBytes = ProtocolCrypto.sessionActionSigningBytes(
+            action = "delete",
+            targetId = "0980b192-b0fa-41ac-8140-8e488dd20073",
+            mode = "",
+            monotonicSeq = 9L,
+            timestampSec = 1796574500L,
+        )
+        assertEquals(
+            "claude-watch-v2|session|delete|0980b192-b0fa-41ac-8140-8e488dd20073||9|1796574500",
+            String(delBytes, java.nio.charset.StandardCharsets.UTF_8),
+        )
+
+        var badDelMode = false
+        try {
+            ProtocolCrypto.sessionActionSigningBytes(
+                action = "delete",
+                targetId = "0980b192-b0fa-41ac-8140-8e488dd20073",
+                mode = "chat",
+                monotonicSeq = 10L,
+                timestampSec = 1796574501L,
+            )
+        } catch (_: IllegalArgumentException) {
+            badDelMode = true
+        }
+        assertTrue(badDelMode)
     }
 
     @Test

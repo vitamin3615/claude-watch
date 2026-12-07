@@ -49,6 +49,8 @@ class HostConfig:
     desk_presence_ttl_seconds: float = 43_200.0  # 12h mtime TTL for notification suppression only
     notify_cooldown_seconds: float = 60.0
     notify_daily_cap: int = 50
+    trash_retention_days: int = 30
+    trash_max_bytes: int = 512 * 1024 * 1024
 
     # Payload Size & Fail-Closed Limits
     max_tool_input_bytes: int = 65_536
@@ -109,6 +111,10 @@ class HostConfig:
     @property
     def policy_config_path(self) -> Path:
         return self.home_dir / "policy.json"
+
+    @property
+    def trash_dir(self) -> Path:
+        return self.home_dir / "trash"
 
     @property
     def desk_presence_path(self) -> Path:

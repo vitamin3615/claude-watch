@@ -74,11 +74,17 @@ from claude_watch.policy import (
 )
 from claude_watch.sessions import (
     MAX_BG_WATCH_SESSIONS,
+    UUID_RE,
     ManagedPtySession,
     cleanup_stale_bg_configs,
     extract_last_exchange,
+    invalidate_agents_cache,
+    is_canonical_uuid,
+    is_uuid_in_other_proc_cmdline,
     list_recent_conversations,
+    query_claude_agents_checked,
     spawn_managed_watch_session,
+    trash_claude_session,
 )
 from claude_watch.speech import MockSpeechEngine, SpeechEngine
 from claude_watch.store import AuditLogger, StateStore
@@ -142,6 +148,39 @@ def _proc_cwd(pid: int) -> Path | None:
         return Path(os.path.realpath(f"/proc/{pid}/cwd"))
     except OSError:
         return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        txt = stat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    rparen = txt.rfind(")")
+    if rparen == -1:
+        return False
+    rest = txt[rparen + 2 :].split()
+    if not rest:
+        return False
+    return rest[0] != "Z"
+
+
+def _wait_for_pid_gone(pid: int, timeout_s: float = 3.0) -> bool:
+    """Wait for an already-detached child PID to exit (sending SIGTERM once if still running)."""
+    if not _is_pid_alive(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _is_pid_alive(pid)
 
 
 def _find_claude_ancestor_pid(pid: int, max_depth: int = 12) -> int | None:
@@ -334,6 +373,7 @@ class BridgeDaemon:
         self._expected_bg_last_exchange: dict[str, tuple[str, str]] = {}
         self._managed_ptys: dict[str, ManagedPtySession] = {}
         self._auto_spawn_lock = asyncio.Lock()
+        self._deleting_ids: set[str] = set()
         self._cancelled_turns: collections.deque[str] = collections.deque(maxlen=32)
         self._pending_notify_acks: dict[str, tuple[frozenset[Any], asyncio.Future[bool]]] = {}
         self._policy_cache_key: tuple[int, int, int] | None = None
@@ -811,6 +851,43 @@ class BridgeDaemon:
                 return matches[0]
         return None
 
+    def _drop_session_state(
+        self,
+        sid: str,
+        *,
+        expected_sess: RegisteredSession | None = None,
+        reason: str = "session_disconnected",
+        broadcast_update: bool = True,
+    ) -> RegisteredSession | None:
+        """Idempotently evict a live session, cancel any pending approval/turn, and re-point active_session_id."""
+        cur = self.sessions.get(sid)
+        if expected_sess is not None and cur is not expected_sess:
+            return None
+        if cur is None:
+            return None
+        self.sessions.pop(sid, None)
+        stale_slot = self.pending_slots.pop(sid, None)
+        if stale_slot is not None:
+            if stale_slot.poll_future is not None and not stale_slot.poll_future.done():
+                fallback_dec = "deny" if (stale_slot.is_managed_pty or reason == "session_deleted") else "ask"
+                stale_slot.poll_future.set_result({"decision": fallback_dec, "reason": reason})
+            self._spawn(self.broadcast_to_watch("card_cancel", {"session_id": sid, "request_id": stale_slot.request_id}))
+        self.store.finish_session_turns(sid)
+        if self.active_turn and self.active_turn[0] == sid:
+            self.active_turn = None
+        if self.mode_to_session.get(cur.mode) == sid:
+            fallback = next((s.session_id for s in self.sessions.values() if s.mode == cur.mode), None)
+            if fallback:
+                self.mode_to_session[cur.mode] = fallback
+            else:
+                self.mode_to_session.pop(cur.mode, None)
+        if self.active_session_id == sid:
+            self.active_session_id = self._resolve_active_session_id()
+        self.audit.log("shim_disconnected", {"session_id": sid, "reason": reason})
+        if broadcast_update:
+            self._spawn(self._broadcast_sessions_update(include_history=True))
+        return cur
+
     async def _handle_unix_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = _get_peer_cred(writer)
         if peer is None or peer[1] != os.getuid():
@@ -858,6 +935,9 @@ class BridgeDaemon:
                     sid = sanitize_display_text(str(msg.get("session_id", "")), max_len=64)
                     if not sid or "|" in sid:
                         await _reject_shim("invalid_session_id")
+                        break
+                    if sid in self._deleting_ids:
+                        await _reject_shim("session_deleting", {"session_id": sid})
                         break
                     # Allow clean reconnect ONLY when the exact same Claude ancestor PID re-registers the same sid!
                     existing_sid_sess = self.sessions.get(sid)
@@ -956,6 +1036,10 @@ class BridgeDaemon:
                         c_segs = split_bilingual_tts_chunks(init_reply)
                         if c_segs:
                             init_reply_lang = str(c_segs[0].get("lang") or "en-US")
+
+                    if sid in self._deleting_ids or (claude_sid and claude_sid in self._deleting_ids):
+                        await _reject_shim("session_deleting", {"session_id": sid, "claude_session_id": claude_sid})
+                        break
 
                     sess = RegisteredSession(
                         session_id=sid,
@@ -1082,30 +1166,12 @@ class BridgeDaemon:
             self.audit.log("unix_handler_error", {"error": str(exc)})
         finally:
             if registered_sess is not None:
-                sid = registered_sess.session_id
-                # Only pop if THIS exact RegisteredSession is still registered (prevents reconnect eviction race!)
-                if self.sessions.get(sid) is registered_sess:
-                    self.sessions.pop(sid, None)
-                    stale_slot = self.pending_slots.pop(sid, None)
-                    if stale_slot is not None:
-                        if stale_slot.poll_future is not None and not stale_slot.poll_future.done():
-                            fallback_dec = "deny" if stale_slot.is_managed_pty else "ask"
-                            stale_slot.poll_future.set_result({"decision": fallback_dec, "reason": "session_disconnected"})
-                        self._spawn(self.broadcast_to_watch("card_cancel", {"session_id": sid, "request_id": stale_slot.request_id}))
-                    self.store.finish_session_turns(sid)
-                    if self.active_turn and self.active_turn[0] == sid:
-                        self.active_turn = None
-                    # Re-point mode_to_session to any remaining live session of same mode
-                    if self.mode_to_session.get(registered_sess.mode) == sid:
-                        fallback = next((s.session_id for s in self.sessions.values() if s.mode == registered_sess.mode), None)
-                        if fallback:
-                            self.mode_to_session[registered_sess.mode] = fallback
-                        else:
-                            self.mode_to_session.pop(registered_sess.mode, None)
-                    if self.active_session_id == sid:
-                        self.active_session_id = self._resolve_active_session_id()
-                    self.audit.log("shim_disconnected", {"session_id": sid})
-                    self._spawn(self._broadcast_sessions_update(include_history=True))
+                self._drop_session_state(
+                    registered_sess.session_id,
+                    expected_sess=registered_sess,
+                    reason="session_disconnected",
+                    broadcast_update=True,
+                )
             writer.close()
             try:
                 await writer.wait_closed()
@@ -1786,6 +1852,7 @@ class BridgeDaemon:
         if include_history:
             try:
                 pre_live_claude_sids = {s.claude_session_id for s in self.sessions.values() if s.claude_session_id}
+                pre_live_claude_sids.update(self._deleting_ids)
                 history_entries = await asyncio.to_thread(
                     list_recent_conversations,
                     limit=8,
@@ -1826,8 +1893,9 @@ class BridgeDaemon:
             "live": live,
         }
         if include_history:
+            excluded_after = live_claude_sids | self._deleting_ids
             payload["history"] = [
-                e.to_wire_dict() for e in history_entries if e.claude_session_id not in live_claude_sids
+                e.to_wire_dict() for e in history_entries if e.claude_session_id not in excluded_after
             ]
         return payload
 
@@ -1939,10 +2007,14 @@ class BridgeDaemon:
         while time.monotonic() < deadline:
             if pre_sid in self.sessions:
                 return
+            if pre_sid in self._deleting_ids or self._managed_ptys.get(pre_sid) is not managed:
+                return
             if not managed.is_alive():
                 break
             await asyncio.sleep(0.25)
         if pre_sid in self.sessions:
+            return
+        if pre_sid in self._deleting_ids or self._managed_ptys.get(pre_sid) is not managed:
             return
         self._expected_bg_sessions.pop(pre_sid, None)
         self._expected_bg_last_exchange.pop(pre_sid, None)
@@ -1987,41 +2059,39 @@ class BridgeDaemon:
             return
 
         if action == "resume":
-            entries = await asyncio.to_thread(list_recent_conversations, limit=40, dedupe=False)
-            match = next((e for e in entries if e.claude_session_id == target_id), None)
-            if match is None:
-                await self._send_signed(ws, "error", {"code": "history_not_found"})
-                return
-            for sid, live_s in self.sessions.items():
-                if live_s.claude_session_id == target_id:
-                    self.active_session_id = sid
-                    self.mode_to_session[live_s.mode] = sid
-                    live_s.last_activity = time.monotonic()
-                    if self.active_turn and self.active_turn[0] != sid:
-                        self.store.finish_session_turns(self.active_turn[0])
-                        self.active_turn = None
-                    await self._broadcast_sessions_update(include_history=False)
-                    return
             pre_sid = f"cw-{uuid.uuid4().hex[:8]}"
             pre_cfg = self.config.runtime_dir / "bg_cfg" / pre_sid
             async with self._auto_spawn_lock:
-                # Re-check under lock to prevent double-tap duplicate non-forked --resume PTYs!
+                if target_id in self._deleting_ids:
+                    if ws in self.ws_clients:
+                        await self._send_signed(ws, "error", {"code": "session_protected"})
+                    return
                 for sid, live_s in self.sessions.items():
                     if live_s.claude_session_id == target_id:
                         self.active_session_id = sid
                         self.mode_to_session[live_s.mode] = sid
                         live_s.last_activity = time.monotonic()
+                        if self.active_turn and self.active_turn[0] != sid:
+                            self.store.finish_session_turns(self.active_turn[0])
+                            self.active_turn = None
                         await self._broadcast_sessions_update(include_history=False)
                         return
                 for b_sid, b_pty in list(self._managed_ptys.items()):
                     exp = self._expected_bg_sessions.get(b_sid)
                     if b_pty.is_alive() and (b_pty.claude_session_id == target_id or (exp is not None and exp[3] == target_id)):
-                        await self._send_signed(
-                            ws,
-                            "session_starting",
-                            {"watch_session_id": b_sid, "title": b_pty.title, "mode": b_pty.mode},
-                        )
+                        if ws in self.ws_clients:
+                            await self._send_signed(
+                                ws,
+                                "session_starting",
+                                {"watch_session_id": b_sid, "title": b_pty.title, "mode": b_pty.mode},
+                            )
                         return
+                entries = await asyncio.to_thread(list_recent_conversations, limit=40, dedupe=False)
+                match = next((e for e in entries if e.claude_session_id == target_id), None)
+                if match is None:
+                    if ws in self.ws_clients:
+                        await self._send_signed(ws, "error", {"code": "history_not_found"})
+                    return
                 self._expected_bg_sessions[pre_sid] = (
                     pre_sid,
                     pre_cfg,
@@ -2033,11 +2103,12 @@ class BridgeDaemon:
                 self.store.clear_stale_in_flight()
                 self.active_turn = None
                 try:
-                    await self._send_signed(
-                        ws,
-                        "session_starting",
-                        {"watch_session_id": pre_sid, "title": match.title, "mode": match.mode},
-                    )
+                    if ws in self.ws_clients:
+                        await self._send_signed(
+                            ws,
+                            "session_starting",
+                            {"watch_session_id": pre_sid, "title": match.title, "mode": match.mode},
+                        )
                     await self._evict_managed_pty_cap()
                     managed = await asyncio.to_thread(
                         spawn_managed_watch_session,
@@ -2067,8 +2138,306 @@ class BridgeDaemon:
                     self._expected_bg_sessions.pop(pre_sid, None)
                     self._expected_bg_last_exchange.pop(pre_sid, None)
                     self.audit.log("bg_session_spawn_failed", {"action": "resume", "error": str(exc)})
-                    await self._send_signed(ws, "error", {"code": f"resume_failed:{str(exc)[:60]}"})
+                    if ws in self.ws_clients:
+                        await self._send_signed(ws, "error", {"code": f"resume_failed:{str(exc)[:60]}"})
             return
+
+    async def _send_delete_error(self, ws: Any, code: str) -> None:
+        if ws in self.ws_clients:
+            await self._send_signed(ws, "error", {"code": code})
+
+    async def _run_session_delete_action(self, ws: Any, target_id: str, watch_id: str) -> None:
+        """Fail-closed Watch-initiated soft-delete (move to ~/.claude-watch/trash/) with PC-session protection."""
+        async with self._auto_spawn_lock:
+            if not target_id:
+                await self._send_delete_error(ws, "session_not_found")
+                return
+            if target_id in self._deleting_ids:
+                await self._send_delete_error(ws, "session_protected")
+                return
+
+            sess = self.sessions.get(target_id)
+            managed = self._managed_ptys.get(target_id)
+            exp = self._expected_bg_sessions.get(target_id)
+
+            # Also check if target_id is a Claude UUID matching a live session or fork parent
+            if sess is None and managed is None and exp is None:
+                for m in self._managed_ptys.values():
+                    if m.forked_from and m.forked_from == target_id:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "fork_parent"})
+                        await self._send_delete_error(ws, "session_protected")
+                        return
+                live_by_uuid = next((s for s in self.sessions.values() if s.claude_session_id == target_id), None)
+                if live_by_uuid is not None:
+                    if not live_by_uuid.bg_agent_id and live_by_uuid.session_id not in self._managed_ptys:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "non_bg_live_uuid"})
+                        await self._send_delete_error(ws, "session_protected")
+                        return
+                    sess = live_by_uuid
+                    managed = self._managed_ptys.get(live_by_uuid.session_id)
+                    exp = self._expected_bg_sessions.get(live_by_uuid.session_id)
+                else:
+                    pty_by_uuid = next((m for m in self._managed_ptys.values() if m.claude_session_id == target_id), None)
+                    if pty_by_uuid is not None:
+                        managed = pty_by_uuid
+                        sess = self.sessions.get(pty_by_uuid.watch_session_id)
+                        exp = self._expected_bg_sessions.get(pty_by_uuid.watch_session_id)
+
+            # Path A: Live session (Watch-spawned bg PTY vs protected PC `cw` terminal)
+            if sess is not None or managed is not None or exp is not None:
+                live_sid = (
+                    sess.session_id
+                    if sess is not None
+                    else (managed.watch_session_id if managed is not None else target_id)
+                )
+                is_watch_bg = bool(
+                    (sess is not None and sess.bg_agent_id)
+                    or managed is not None
+                    or exp is not None
+                )
+                if not is_watch_bg:
+                    self.audit.log("session_delete_refused", {"target_id": target_id, "session_id": live_sid, "reason": "non_bg_live_session"})
+                    await self._send_delete_error(ws, "session_protected")
+                    return
+
+                claude_sid = (
+                    (managed.claude_session_id if managed is not None else "")
+                    or (sess.claude_session_id if sess is not None else "")
+                    or (exp[3] if exp is not None else "")
+                ).strip()
+                forked_from = (managed.forked_from if managed is not None else "").strip()
+                title = (
+                    (sess.title if sess is not None else "")
+                    or (managed.title if managed is not None else "")
+                    or (exp[2] if exp is not None else "")
+                )
+                cwd = (
+                    (str(sess.worktree_root) if sess is not None else "")
+                    or (managed.cwd if managed is not None else "")
+                )
+                own_pids: set[int] = set()
+                if managed is not None and getattr(managed.proc, "pid", None):
+                    own_pids.add(int(managed.proc.pid))
+                if sess is not None and sess.claude_pid:
+                    own_pids.add(int(sess.claude_pid))
+
+                if forked_from and claude_sid == forked_from:
+                    self.audit.log("session_delete_refused", {"target_id": target_id, "session_id": live_sid, "reason": "fork_parent_mismatch"})
+                    await self._send_delete_error(ws, "session_protected")
+                    return
+
+                deleting_tokens = {tok for tok in (target_id, live_sid, claude_sid) if tok}
+                async with self._get_session_lock(live_sid):
+                    self._deleting_ids.update(deleting_tokens)
+                    try:
+                        managed_popped = self._managed_ptys.pop(live_sid, None)
+                        managed_to_stop = managed_popped or managed
+                        self._expected_bg_sessions.pop(live_sid, None)
+                        self._expected_bg_last_exchange.pop(live_sid, None)
+
+                        dropped = self._drop_session_state(live_sid, reason="session_deleted", broadcast_update=False)
+                        if dropped is not None:
+                            try:
+                                dropped.writer.close()
+                            except Exception:
+                                pass
+
+                        # Stop the managed process and verify it has ACTUALLY exited BEFORE touching disk!
+                        if managed_to_stop is not None:
+                            await asyncio.to_thread(managed_to_stop.stop)
+                            if managed_to_stop.proc.poll() is None:
+                                self.audit.log(
+                                    "session_delete_failed",
+                                    {
+                                        "target_id": target_id,
+                                        "session_id": live_sid,
+                                        "reason": "session_stop_failed",
+                                        "pid": getattr(managed_to_stop.proc, "pid", None),
+                                    },
+                                )
+                                await self._send_delete_error(ws, "session_stop_failed")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+                        elif dropped is not None and dropped.claude_pid is not None:
+                            exited = await asyncio.to_thread(_wait_for_pid_gone, dropped.claude_pid, 3.0)
+                            if not exited:
+                                self.audit.log(
+                                    "session_delete_failed",
+                                    {
+                                        "target_id": target_id,
+                                        "session_id": live_sid,
+                                        "reason": "session_stop_failed",
+                                        "pid": dropped.claude_pid,
+                                    },
+                                )
+                                await self._send_delete_error(ws, "session_stop_failed")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+
+                        trashed = False
+                        if claude_sid:
+                            if not is_canonical_uuid(claude_sid):
+                                self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "non_canonical_uuid"})
+                                await self._send_delete_error(ws, "session_protected")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+                            if any(s.claude_session_id == claude_sid for s in self.sessions.values()):
+                                self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "open_in_other_live_session"})
+                                await self._send_delete_error(ws, "session_open_elsewhere")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+                            agents, agents_ok = await asyncio.to_thread(query_claude_agents_checked, 0.0)
+                            if not agents_ok:
+                                self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "agents_check_failed"})
+                                await self._send_delete_error(ws, "session_open_elsewhere")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+                            other_open = any(
+                                str(a.get("sessionId", "")) == claude_sid
+                                and a.get("status") != "stopped"
+                                and not (isinstance(a.get("pid"), int) and a["pid"] in own_pids)
+                                for a in agents
+                            )
+                            if other_open or await asyncio.to_thread(
+                                is_uuid_in_other_proc_cmdline, claude_sid, exclude_pids=own_pids
+                            ):
+                                self.audit.log("session_delete_refused", {"target_id": target_id, "claude_session_id": claude_sid, "reason": "open_elsewhere"})
+                                await self._send_delete_error(ws, "session_open_elsewhere")
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+
+                            ok, status, slot_dir = await asyncio.to_thread(
+                                trash_claude_session,
+                                claude_session_id=claude_sid,
+                                trash_root=self.config.trash_dir,
+                                cwd=cwd,
+                                title=title,
+                                forked_from=forked_from,
+                                watch_id=watch_id,
+                                allow_missing=True,
+                                max_age_days=self.config.trash_retention_days,
+                                max_bytes=self.config.trash_max_bytes,
+                            )
+                            if not ok:
+                                self.audit.log(
+                                    "session_delete_failed",
+                                    {"target_id": target_id, "session_id": live_sid, "claude_session_id": claude_sid, "reason": status},
+                                )
+                                await self._send_delete_error(ws, status)
+                                await self._broadcast_sessions_update(include_history=True)
+                                return
+                            trashed = status in ("trashed", "trashed_recreated")
+                            if status == "trashed_recreated":
+                                self.audit.log(
+                                    "session_recreated",
+                                    {"target_id": target_id, "claude_session_id": claude_sid, "slot": str(slot_dir or "")},
+                                )
+
+                        invalidate_agents_cache()
+                        self.audit.log(
+                            "session_deleted",
+                            {
+                                "target_id": target_id,
+                                "session_id": live_sid,
+                                "claude_session_id": claude_sid,
+                                "trashed": trashed,
+                                "was_live": True,
+                            },
+                        )
+                        if ws in self.ws_clients:
+                            await self._send_signed(ws, "session_deleted", {"target_id": target_id, "trashed": trashed})
+                        await self._broadcast_sessions_update(include_history=True)
+                    finally:
+                        self._deleting_ids.difference_update(deleting_tokens)
+                return
+
+            # Path B: History conversation UUID
+            if is_canonical_uuid(target_id):
+                self._deleting_ids.add(target_id)
+                try:
+                    if any(s.claude_session_id == target_id for s in self.sessions.values()):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "live_session"})
+                        await self._send_delete_error(ws, "session_protected")
+                        return
+                    if any(m.forked_from == target_id for m in self._managed_ptys.values()):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "fork_parent"})
+                        await self._send_delete_error(ws, "session_protected")
+                        return
+
+                    agents, agents_ok = await asyncio.to_thread(query_claude_agents_checked, 0.0)
+                    if not agents_ok:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "agents_check_failed"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+                    open_sids = {
+                        str(a.get("sessionId", ""))
+                        for a in agents
+                        if a.get("sessionId") and a.get("status") != "stopped"
+                    }
+                    if target_id in open_sids or await asyncio.to_thread(is_uuid_in_other_proc_cmdline, target_id):
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "open_elsewhere"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+
+                    entries = await asyncio.to_thread(
+                        list_recent_conversations,
+                        limit=60,
+                        dedupe=False,
+                        agents=agents,
+                    )
+                    match = next((e for e in entries if e.claude_session_id == target_id), None)
+                    if match is None:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "history_not_found"})
+                        await self._send_delete_error(ws, "session_not_found")
+                        return
+                    if match.is_open_elsewhere:
+                        self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "entry_open_elsewhere"})
+                        await self._send_delete_error(ws, "session_open_elsewhere")
+                        return
+
+                    ok, status, slot_dir = await asyncio.to_thread(
+                        trash_claude_session,
+                        claude_session_id=target_id,
+                        trash_root=self.config.trash_dir,
+                        entry_path=match.path,
+                        cwd=match.cwd,
+                        title=match.title,
+                        watch_id=watch_id,
+                        allow_missing=False,
+                        max_age_days=self.config.trash_retention_days,
+                        max_bytes=self.config.trash_max_bytes,
+                    )
+                    if not ok:
+                        self.audit.log("session_delete_failed", {"target_id": target_id, "reason": status})
+                        await self._send_delete_error(ws, status)
+                        return
+                    if status == "trashed_recreated":
+                        self.audit.log("session_recreated", {"target_id": target_id, "slot": str(slot_dir or "")})
+
+                    invalidate_agents_cache()
+                    self.audit.log(
+                        "session_deleted",
+                        {
+                            "target_id": target_id,
+                            "claude_session_id": target_id,
+                            "trashed": True,
+                            "was_live": False,
+                            "title": match.title,
+                        },
+                    )
+                    if ws in self.ws_clients:
+                        await self._send_signed(ws, "session_deleted", {"target_id": target_id, "trashed": True})
+                    await self._broadcast_sessions_update(include_history=True)
+                finally:
+                    self._deleting_ids.discard(target_id)
+                return
+
+            # Path C: Non-canonical UUID / traversal attempt vs unknown target
+            if "/" in target_id or "\\" in target_id or ".." in target_id or UUID_RE.match(target_id):
+                self.audit.log("session_delete_refused", {"target_id": target_id, "reason": "non_canonical_target"})
+                await self._send_delete_error(ws, "session_protected")
+                return
+            await self._send_delete_error(ws, "session_not_found")
 
     async def _handle_session_action(self, ws: Any, msg: dict[str, Any]) -> None:
         """Hardware-signed Watch session select / resume / new_chat command (sig & seq validated inline)."""
@@ -2128,6 +2497,10 @@ class BridgeDaemon:
 
         if action in ("new_chat", "resume"):
             self._spawn(self._run_session_spawn_action(ws, action, target_id))
+            return
+
+        if action == "delete":
+            self._spawn(self._run_session_delete_action(ws, target_id, paired.watch_id))
             return
 
         await self._send_signed(ws, "error", {"code": "invalid_session_action"})

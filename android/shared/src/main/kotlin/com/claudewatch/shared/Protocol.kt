@@ -190,8 +190,11 @@ object ProtocolCrypto {
         monotonicSeq: Long,
         timestampSec: Long,
     ): ByteArray {
-        require(action == "select" || action == "resume" || action == "new_chat")
+        require(action == "select" || action == "resume" || action == "new_chat" || action == "delete")
         require(mode == "code" || mode == "chat" || mode.isEmpty())
+        if (action == "delete") {
+            require(mode.isEmpty()) { "delete session action requires empty mode" }
+        }
         validatePipeField("targetId", targetId)
         return "claude-watch-v2|session|$action|$targetId|$mode|$monotonicSeq|$timestampSec"
             .toByteArray(StandardCharsets.UTF_8)

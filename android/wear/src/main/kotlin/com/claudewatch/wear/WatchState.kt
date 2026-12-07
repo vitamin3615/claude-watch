@@ -53,6 +53,7 @@ data class WatchUiState(
     val historySessions: List<HistorySessionInfo> = emptyList(),
     val lastSessionsRev: Long = 0L,
     val startingSessionTitle: String = "",
+    val deletingSessionId: String = "",
     val sessionIdsByMode: Map<String, String> = emptyMap(),
     val sessionConversations: Map<String, SessionConversation> = emptyMap(),
     val clearedHostSnapshots: Map<String, Set<Pair<String, String>>> = emptyMap(),

@@ -18,9 +18,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,12 +55,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -85,6 +90,7 @@ import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.TimeTextDefaults
+import androidx.wear.compose.material.dialog.Dialog
 import androidx.wear.compose.material.scrollAway
 import androidx.wear.input.RemoteInputIntentHelper
 import androidx.wear.remote.interactions.RemoteActivityHelper
@@ -475,6 +481,12 @@ class MainActivity : ComponentActivity() {
                                     socketClient.sendSessionAction("resume", hist.claudeSessionId, hist.mode)
                                     overlay = WatchOverlay.NONE
                                 },
+                                onConfirmDelete = { targetId ->
+                                    vibrateTick()
+                                    socketClient.sendSessionAction("delete", targetId, "")
+                                },
+                                onHapticConfirm = { vibrateHeavyClick() },
+                                onHapticRefused = { vibrateRefused() },
                                 onRefresh = { socketClient.sendSessionsRefresh() },
                             )
                         }
@@ -924,6 +936,20 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val vm = getSystemService(VibratorManager::class.java)
             vm.defaultVibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
+        }
+    }
+
+    private fun vibrateHeavyClick() {
+        runCatching {
+            val vm = getSystemService(VibratorManager::class.java)
+            vm.defaultVibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+        }
+    }
+
+    private fun vibrateRefused() {
+        runCatching {
+            val vm = getSystemService(VibratorManager::class.java)
+            vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 28, 45, 28), -1))
         }
     }
 
@@ -1561,15 +1587,61 @@ private fun SettingsScreen(
     }
 }
 
+private data class DeletePromptTarget(
+    val targetId: String,
+    val title: String,
+    val isLive: Boolean,
+    val isProtected: Boolean,
+    val protectedReason: String = "",
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionRowPill(
+    backgroundColor: Color,
+    borderColor: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.55f)
+            .clip(shape)
+            .background(backgroundColor, shape)
+            .border(BorderStroke(0.75.dp, borderColor), shape)
+            .combinedClickable(
+                enabled = enabled,
+                role = Role.Button,
+                onLongClickLabel = "Delete session",
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        content()
+    }
+}
+
 @Composable
 private fun SessionsScreen(
     ui: WatchUiState,
     onNewChat: () -> Unit,
     onSelectLive: (LiveSessionInfo) -> Unit,
     onResumeHistory: (HistorySessionInfo) -> Unit,
+    onConfirmDelete: (String) -> Unit,
+    onHapticConfirm: () -> Unit,
+    onHapticRefused: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     val listState = rememberScalingLazyListState()
+    var deletePrompt by remember { mutableStateOf<DeletePromptTarget?>(null) }
+
     Scaffold(
         timeText = { CwTimeText(modifier = Modifier.scrollAway(listState)) },
         positionIndicator = { PositionIndicator(scalingLazyListState = listState) },
@@ -1583,16 +1655,38 @@ private fun SessionsScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            item {
-                Text(
-                    text = "SESSIONS",
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.1.sp,
-                    color = CwColors.Terracotta,
-                )
+            item(key = "hdr:title") {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "SESSIONS",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.1.sp,
+                        color = CwColors.Terracotta,
+                    )
+                    Text(
+                        text = "Hold session to trash",
+                        fontSize = 8.5.sp,
+                        color = CwColors.TextTertiary,
+                    )
+                }
             }
-            item {
+            if (ui.lastError.isNotBlank()) {
+                item(key = "hdr:error") {
+                    Text(
+                        text = ui.lastError,
+                        fontSize = 9.5.sp,
+                        color = CwColors.ErrorSoft,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            item(key = "act:new_chat") {
                 Chip(
                     onClick = onNewChat,
                     label = { Text("+ New Chat", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
@@ -1604,7 +1698,7 @@ private fun SessionsScreen(
                 )
             }
             if (ui.liveSessions.isNotEmpty()) {
-                item {
+                item(key = "hdr:live") {
                     Text(
                         text = "LIVE ON PC",
                         fontSize = 8.5.sp,
@@ -1615,43 +1709,62 @@ private fun SessionsScreen(
                 }
                 for (live in ui.liveSessions) {
                     val isActive = live.sessionId == ui.activeSessionId()
-                    item {
-                        Chip(
+                    val isDeleting = ui.deletingSessionId == live.sessionId
+                    item(key = "live:${live.sessionId}") {
+                        SessionRowPill(
+                            backgroundColor = if (isActive) CwColors.PillActive else CwColors.CardTop,
+                            borderColor = if (isActive) CwColors.Terracotta.copy(alpha = 0.6f) else CwColors.Hairline,
+                            enabled = !isDeleting,
                             onClick = { onSelectLive(live) },
-                            label = {
-                                Column {
-                                    val badge = if (live.mode == "chat") "Chat" else "Code · ${live.project}"
-                                    val tag = if (isActive) " · Active" else ""
-                                    Text(
-                                        text = "● $badge$tag",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                            onLongClick = {
+                                if (ui.deletingSessionId.isNotBlank()) return@SessionRowPill
+                                val label = live.title.ifBlank { live.project }
+                                if (!live.isBg) {
+                                    onHapticRefused()
+                                    deletePrompt = DeletePromptTarget(
+                                        targetId = live.sessionId,
+                                        title = label,
+                                        isLive = true,
+                                        isProtected = true,
+                                        protectedReason = "Active on PC — close terminal first",
                                     )
-                                    Text(
-                                        text = live.title.ifBlank { live.project },
-                                        fontSize = 9.5.sp,
-                                        color = CwColors.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                } else {
+                                    onHapticConfirm()
+                                    deletePrompt = DeletePromptTarget(
+                                        targetId = live.sessionId,
+                                        title = label,
+                                        isLive = true,
+                                        isProtected = false,
                                     )
                                 }
                             },
-                            colors = ChipDefaults.primaryChipColors(
-                                backgroundColor = if (isActive) CwColors.PillActive else CwColors.CardTop,
-                                contentColor = if (isActive) CwColors.ConnectedGreen else CwColors.TextPrimary,
-                            ),
-                            border = ChipDefaults.chipBorder(
-                                BorderStroke(0.75.dp, if (isActive) CwColors.Terracotta.copy(alpha = 0.6f) else CwColors.Hairline)
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                val badge = if (live.mode == "chat") "Chat" else "Code · ${live.project}"
+                                val activeTag = if (isActive) " · Active" else ""
+                                val pcTag = if (!live.isBg) " · On PC" else ""
+                                Text(
+                                    text = "● $badge$activeTag$pcTag",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isActive) CwColors.ConnectedGreen else CwColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (isDeleting) "Moving to trash…" else live.title.ifBlank { live.project },
+                                    fontSize = 9.5.sp,
+                                    color = if (isDeleting) CwColors.ErrorSoft else CwColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
             if (ui.historySessions.isNotEmpty()) {
-                item {
+                item(key = "hdr:hist") {
                     Text(
                         text = "RECENT (RESUME)",
                         fontSize = 8.5.sp,
@@ -1661,38 +1774,59 @@ private fun SessionsScreen(
                     )
                 }
                 for (hist in ui.historySessions) {
-                    item {
-                        Chip(
+                    val isDeleting = ui.deletingSessionId == hist.claudeSessionId
+                    item(key = "hist:${hist.claudeSessionId}") {
+                        SessionRowPill(
+                            backgroundColor = CwColors.CardSubtle,
+                            borderColor = CwColors.Hairline,
+                            enabled = !isDeleting,
                             onClick = { onResumeHistory(hist) },
-                            label = {
-                                Column {
-                                    val modeTag = if (hist.mode == "chat") "Chat" else hist.project
-                                    val forkTag = if (hist.isOpenElsewhere) " · Fork" else ""
-                                    Text(
-                                        text = "$modeTag · ${hist.ageLabel}$forkTag",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = CwColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                            onLongClick = {
+                                if (ui.deletingSessionId.isNotBlank()) return@SessionRowPill
+                                if (hist.isOpenElsewhere) {
+                                    onHapticRefused()
+                                    deletePrompt = DeletePromptTarget(
+                                        targetId = hist.claudeSessionId,
+                                        title = hist.title,
+                                        isLive = false,
+                                        isProtected = true,
+                                        protectedReason = "Active on PC — close terminal first",
                                     )
-                                    Text(
-                                        text = hist.title,
-                                        fontSize = 9.5.sp,
-                                        color = CwColors.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                } else {
+                                    onHapticConfirm()
+                                    deletePrompt = DeletePromptTarget(
+                                        targetId = hist.claudeSessionId,
+                                        title = hist.title,
+                                        isLive = false,
+                                        isProtected = false,
                                     )
                                 }
                             },
-                            colors = ChipDefaults.primaryChipColors(backgroundColor = CwColors.CardSubtle, contentColor = CwColors.TextPrimary),
-                            border = ChipDefaults.chipBorder(BorderStroke(0.75.dp, CwColors.Hairline)),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                val modeTag = if (hist.mode == "chat") "Chat" else hist.project
+                                val forkTag = if (hist.isOpenElsewhere) " · Fork" else ""
+                                Text(
+                                    text = "$modeTag · ${hist.ageLabel}$forkTag",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = CwColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (isDeleting) "Moving to trash…" else hist.title,
+                                    fontSize = 9.5.sp,
+                                    color = if (isDeleting) CwColors.ErrorSoft else CwColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
-            item {
+            item(key = "act:refresh") {
                 Chip(
                     onClick = onRefresh,
                     label = { Text("Refresh List", fontSize = 10.5.sp, color = CwColors.TextSecondary) },
@@ -1700,6 +1834,142 @@ private fun SessionsScreen(
                     border = ChipDefaults.chipBorder(BorderStroke(0.75.dp, CwColors.Hairline)),
                     modifier = Modifier.fillMaxWidth().height(34.dp),
                 )
+            }
+        }
+    }
+
+    Dialog(
+        showDialog = deletePrompt != null,
+        onDismissRequest = { deletePrompt = null },
+    ) {
+        val target = deletePrompt
+        if (target != null) {
+            var trashReady by remember(target.targetId) { mutableStateOf(false) }
+            LaunchedEffect(target.targetId) {
+                if (!target.isProtected) {
+                    delay(300L)
+                    trashReady = true
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(CwColors.Canvas)
+                    .padding(horizontal = 14.dp, vertical = 22.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (target.isProtected) {
+                        Text(
+                            text = "PROTECTED",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            color = CwColors.WorkingAmber,
+                        )
+                        Text(
+                            text = target.title,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CwColors.TextPrimary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = target.protectedReason,
+                            fontSize = 9.5.sp,
+                            color = CwColors.TextSecondary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Button(
+                            onClick = { deletePrompt = null },
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.buttonColors(
+                                backgroundColor = CwColors.Pill,
+                                contentColor = CwColors.TextPrimary,
+                            ),
+                            modifier = Modifier
+                                .width(88.dp)
+                                .height(38.dp)
+                                .border(0.75.dp, CwColors.Hairline, RoundedCornerShape(50)),
+                        ) {
+                            Text("OK", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Text(
+                            text = "MOVE TO TRASH?",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            color = CwColors.ErrorSoft,
+                        )
+                        Text(
+                            text = target.title,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CwColors.TextPrimary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (target.isLive) "Stops session · Recoverable on PC" else "Recoverable on PC",
+                            fontSize = 9.sp,
+                            color = CwColors.TextTertiary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(40.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = { deletePrompt = null },
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    backgroundColor = CwColors.Pill,
+                                    contentColor = CwColors.TextPrimary,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(40.dp)
+                                    .border(0.75.dp, CwColors.Hairline, RoundedCornerShape(50)),
+                            ) {
+                                Text("Cancel", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = {
+                                    if (trashReady) {
+                                        val confirmedId = target.targetId
+                                        deletePrompt = null
+                                        onConfirmDelete(confirmedId)
+                                    }
+                                },
+                                enabled = trashReady,
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    backgroundColor = CwColors.DangerBg,
+                                    contentColor = CwColors.TextPrimary,
+                                    disabledBackgroundColor = CwColors.DangerBg.copy(alpha = 0.45f),
+                                    disabledContentColor = CwColors.TextSecondary,
+                                ),
+                                modifier = Modifier.weight(1f).height(40.dp),
+                            ) {
+                                Text("Trash", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

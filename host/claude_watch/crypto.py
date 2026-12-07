@@ -256,10 +256,12 @@ def build_session_action_signing_bytes(
     monotonic_seq: int,
     timestamp: int,
 ) -> bytes:
-    if action not in ("select", "resume", "new_chat"):
+    if action not in ("select", "resume", "new_chat", "delete"):
         raise ValueError(f"Invalid session action: {action}")
     if mode not in ("code", "chat", ""):
         raise ValueError(f"Invalid mode: {mode}")
+    if action == "delete" and mode != "":
+        raise ValueError("delete session action requires empty mode")
     for nm, val in (("target_id", target_id),):
         _validate_pipe_field(nm, val)
     msg = f"claude-watch-v2|session|{action}|{target_id}|{mode}|{monotonic_seq}|{timestamp}"

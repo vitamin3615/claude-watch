@@ -263,14 +263,17 @@ class WatchSocketClient private constructor(private val appContext: Context) {
     }
 
     fun sendSessionAction(action: String, targetId: String, mode: String) {
-        // Immediately stop stale audio and clear/swap the visible conversation box so text from a previous
-        // session never leaks across `+ New Chat`, `resume`, or `select` transitions!
-        tts.bargeInStop()
+        // Only interrupt TTS/active conversation when switching/starting OR when deleting the ACTIVE session!
+        val currentActive = WatchStateStore.state.value.activeSessionId()
+        if (action != "delete" || (targetId.isNotBlank() && targetId == currentActive)) {
+            tts.bargeInStop()
+        }
         WatchStateStore.update { s ->
             when (action) {
                 "new_chat", "resume" -> s.copy(
                     status = "Idle",
                     startingSessionTitle = if (action == "new_chat") "New Chat" else "Resuming…",
+                    deletingSessionId = "",
                     lastTranscript = "",
                     lastReply = "",
                     lastReplyTurnId = "",
@@ -303,6 +306,32 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                         lastError = "",
                     )
                 }
+                "delete" -> {
+                    val deletingActive = targetId.isNotBlank() && targetId == s.activeSessionId()
+                    if (deletingActive) {
+                        val clearPending = s.pendingCard != null && s.pendingCard.sessionId == targetId
+                        s.copy(
+                            status = "Idle",
+                            deletingSessionId = targetId,
+                            sessionConversations = s.sessionConversations - targetId,
+                            clearedHostSnapshots = s.clearedHostSnapshots - targetId,
+                            sessionIdsByMode = s.sessionIdsByMode.filterValues { it != targetId },
+                            lastTranscript = "",
+                            lastReply = "",
+                            lastReplyTurnId = "",
+                            lastReplyLang = "en-US",
+                            liveToolWhisper = "",
+                            pendingCard = if (clearPending) null else s.pendingCard,
+                            submittingRequestId = if (clearPending) null else s.submittingRequestId,
+                            lastError = "",
+                        )
+                    } else {
+                        s.copy(
+                            deletingSessionId = targetId,
+                            lastError = "",
+                        )
+                    }
+                }
                 else -> s
             }
         }
@@ -333,11 +362,21 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                     sendAuthenticatedOnly(payload)
                 }
             }.onFailure { err ->
-                WatchStateStore.update { it.copy(lastError = "Session error: ${err.message}") }
+                WatchStateStore.update { s ->
+                    s.copy(
+                        deletingSessionId = if (action == "delete" && s.deletingSessionId == targetId) "" else s.deletingSessionId,
+                        lastError = "Session error: ${err.message}",
+                    )
+                }
             }.getOrDefault(true)
             if (!sentOk) {
                 ensureConnected()
-                WatchStateStore.update { it.copy(lastError = "Offline — reconnect & retry") }
+                WatchStateStore.update { s ->
+                    s.copy(
+                        deletingSessionId = if (action == "delete" && s.deletingSessionId == targetId) "" else s.deletingSessionId,
+                        lastError = "Offline — reconnect & retry",
+                    )
+                }
             }
         }
     }
@@ -645,6 +684,9 @@ class WatchSocketClient private constructor(private val appContext: Context) {
             val shouldApplyActiveConv = switchedSession || finishedStarting || resetRev || resolvedActive.isBlank() ||
                 (s.lastTranscript.isBlank() && s.lastReply.isBlank()) ||
                 (activeIdle && (activeConv.transcript.isNotBlank() || activeConv.reply.isNotBlank()))
+            val stillInLive = s.deletingSessionId.isNotBlank() && newLive.any { it.sessionId == s.deletingSessionId }
+            val stillInHist = s.deletingSessionId.isNotBlank() && newHist.any { it.claudeSessionId == s.deletingSessionId }
+            val nextDeletingId = if (resetRev || (!stillInLive && !stillInHist)) "" else s.deletingSessionId
             s.copy(
                 activeSessionId = resolvedActive,
                 mode = nextMode,
@@ -652,6 +694,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 historySessions = newHist,
                 lastSessionsRev = if (rev > 0L) rev else if (resetRev) 0L else s.lastSessionsRev,
                 startingSessionTitle = if (activeObj != null) "" else s.startingSessionTitle,
+                deletingSessionId = nextDeletingId,
                 sessionIdsByMode = updatedMap,
                 sessionConversations = nextConvs,
                 clearedHostSnapshots = nextCleared,
@@ -1390,6 +1433,29 @@ class WatchSocketClient private constructor(private val appContext: Context) {
             "sessions_update" -> {
                 applySessionsSnapshot(body, resetRev = false)
             }
+            "session_deleted" -> {
+                val deletedId = body["target_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val deletedActive = deletedId.isNotBlank() && deletedId == WatchStateStore.state.value.activeSessionId()
+                if (deletedActive) {
+                    tts.bargeInStop()
+                }
+                WatchStateStore.update { s ->
+                    val wasActive = deletedId.isNotBlank() && deletedId == s.activeSessionId()
+                    val clearPending = s.pendingCard != null && s.pendingCard.sessionId == deletedId
+                    s.copy(
+                        deletingSessionId = if (s.deletingSessionId == deletedId || deletedId.isBlank()) "" else s.deletingSessionId,
+                        status = if (wasActive) "Idle" else s.status,
+                        lastTranscript = if (wasActive) "" else s.lastTranscript,
+                        lastReply = if (wasActive) "" else s.lastReply,
+                        lastReplyTurnId = if (wasActive) "" else s.lastReplyTurnId,
+                        lastReplyLang = if (wasActive) "en-US" else s.lastReplyLang,
+                        liveToolWhisper = if (wasActive) "" else s.liveToolWhisper,
+                        pendingCard = if (clearPending) null else s.pendingCard,
+                        submittingRequestId = if (clearPending) null else s.submittingRequestId,
+                        lastError = "",
+                    )
+                }
+            }
             "session_starting" -> {
                 val title = body["title"]?.jsonPrimitive?.contentOrNull ?: "Starting..."
                 tts.bargeInStop()
@@ -1633,6 +1699,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                         e2eeActive = false,
                         status = "Idle (Detached)",
                         startingSessionTitle = "",
+                        deletingSessionId = "",
                         conversationMode = false,
                         convArming = false,
                         pendingCard = null,
@@ -1661,6 +1728,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                             e2eeActive = false,
                             status = "Auth Required",
                             startingSessionTitle = "",
+                            deletingSessionId = "",
                             conversationMode = false,
                             convArming = false,
                             lastError = "Replaced by another Watch",
@@ -1672,23 +1740,35 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 }
                 val clearCard = code == "no_matching_slot" || code == "approval_expired" || code == "toctou_failed"
                 val clearStart = code == "session_offline" || code.startsWith("spawn_failed") || code.startsWith("resume_failed") || code == "session_start_timeout" || code == "history_not_found"
+                val isDeleteError = code == "session_open_elsewhere" ||
+                    code == "session_protected" ||
+                    code == "session_not_found" ||
+                    code == "session_stop_failed" ||
+                    code == "trash_failed" ||
+                    code == "invalid_session_action"
                 WatchStateStore.update { s ->
-                    val resetStatus = if (s.status == "Sending" || s.status == "Thinking") "Idle" else s.status
+                    val resetStatus = if (!isDeleteError && (s.status == "Sending" || s.status == "Thinking")) "Idle" else s.status
                     s.copy(
                         status = resetStatus,
                         startingSessionTitle = if (clearStart) "" else s.startingSessionTitle,
+                        deletingSessionId = "",
                         pendingCard = if (clearCard) null else s.pendingCard,
                         submittingRequestId = null,
-                        liveToolWhisper = "",
+                        liveToolWhisper = if (isDeleteError) s.liveToolWhisper else "",
                         lastError = friendlyHostError(code),
                     )
                 }
-                if (code == "session_offline" || code == "session_mode_mismatch") {
+                if (
+                    code == "session_offline" ||
+                    code == "session_mode_mismatch" ||
+                    code == "session_open_elsewhere" ||
+                    code == "session_not_found"
+                ) {
                     sendSessionsRefresh()
                 }
                 if (code == "empty_transcript") {
                     onEmptyTranscript?.invoke()
-                } else {
+                } else if (!isDeleteError) {
                     onConversationPauseRequired?.invoke("host_error:$code")
                 }
             }
@@ -1700,6 +1780,12 @@ class WatchSocketClient private constructor(private val appContext: Context) {
         code == "empty_transcript" -> "Didn't catch that"
         code == "session_offline" -> "Session offline — tap top pill"
         code == "session_start_timeout" -> "Session start timed out"
+        code == "session_open_elsewhere" -> "Open on PC — close there first"
+        code == "session_protected" -> "Active on PC — close there first"
+        code == "session_not_found" -> "Session already removed"
+        code == "session_stop_failed" -> "Couldn't stop session"
+        code == "trash_failed" -> "Couldn't move to trash"
+        code == "invalid_session_action" -> "Update PC claude-watch to v1.2+"
         code == "max_in_flight_reached" -> "Still finishing previous turn"
         code == "cooldown_active" || code == "inter_turn_cooldown_active" -> "One moment..."
         code == "stt_failed" -> "Speech recognition error"

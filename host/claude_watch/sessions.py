@@ -17,6 +17,8 @@ v0.3.3 design (10-agent audited + Full PC Inheritance with Watch Tier 1/2 Guardr
 from __future__ import annotations
 
 import codecs
+import datetime
+import errno
 import fcntl
 import json
 import os
@@ -26,6 +28,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -68,6 +71,7 @@ class ManagedPtySession:
     master_fd: int
     cfg_dir: Path
     claude_session_id: str = ""
+    forked_from: str = ""
     started_at: float = field(default_factory=time.monotonic)
     last_output: str = ""
     dev_confirmed: bool = False
@@ -188,6 +192,7 @@ class HistoryEntry:
     mtime: float
     age_label: str
     is_open_elsewhere: bool = False
+    path: Path | None = None
 
     def to_wire_dict(self) -> dict[str, Any]:
         return {
@@ -331,6 +336,400 @@ def query_claude_agents_checked(max_age_s: float = 5.0) -> tuple[list[dict[str, 
 def query_claude_agents() -> list[dict[str, Any]]:
     """Query `claude agents --json` safely; returns empty list on failure."""
     return query_claude_agents_checked()[0]
+
+
+def invalidate_agents_cache() -> None:
+    """Clear the short-lived `claude agents --json` cache after spawning or deleting sessions."""
+    global _AGENTS_CACHE_TS, _AGENTS_CACHE_DATA, _AGENTS_CACHE_OK
+    with _AGENTS_CACHE_LOCK:
+        _AGENTS_CACHE_TS = 0.0
+        _AGENTS_CACHE_DATA = []
+        _AGENTS_CACHE_OK = False
+
+
+def is_canonical_uuid(raw: str) -> bool:
+    """Require strict lowercase canonical RFC 4122 UUID (rejects uppercase/path-traversal tricks)."""
+    if not isinstance(raw, str) or not UUID_RE.match(raw) or raw != raw.lower():
+        return False
+    try:
+        return str(uuid.UUID(raw)) == raw
+    except ValueError:
+        return False
+
+
+def is_uuid_in_other_proc_cmdline(claude_sid: str, *, exclude_pids: set[int] | None = None) -> bool:
+    """Best-effort fail-closed check: return True if another live local process references `claude_sid`."""
+    if not is_canonical_uuid(claude_sid):
+        return False
+    skip = {os.getpid()}
+    if exclude_pids:
+        skip.update(exclude_pids)
+    needle = claude_sid.encode("ascii")
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in skip:
+            continue
+        try:
+            data = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in data:
+            return True
+    return False
+
+
+_TRASH_SLOT_RE = re.compile(r"^\d{8}T\d{6}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:_\d+)?$")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                st = os.lstat(fp)
+                if not stat.S_ISLNK(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def prune_trash_dir(
+    trash_root: Path,
+    *,
+    max_age_days: int = 30,
+    max_bytes: int = 512 * 1024 * 1024,
+) -> int:
+    """Safely prune expired or over-cap trash slots (strictly matches slot regex; never follows symlinks)."""
+    try:
+        lst = os.lstat(trash_root)
+    except OSError:
+        return 0
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        return 0
+
+    now = time.time()
+    cutoff = now - max(1, int(max_age_days)) * 86_400.0
+    removed = 0
+    remaining: list[tuple[float, int, Path]] = []
+
+    try:
+        children = list(trash_root.iterdir())
+    except OSError:
+        return 0
+
+    for child in children:
+        if not _TRASH_SLOT_RE.match(child.name):
+            continue
+        try:
+            cst = os.lstat(child)
+        except OSError:
+            continue
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            continue
+        if cst.st_mtime < cutoff:
+            try:
+                shutil.rmtree(child)
+                removed += 1
+            except OSError:
+                pass
+            continue
+        remaining.append((cst.st_mtime, _dir_size_bytes(child), child))
+
+    total_bytes = sum(sz for _, sz, _ in remaining)
+    if total_bytes > max_bytes:
+        remaining.sort(key=lambda item: item[0])  # oldest first
+        for _mtime, sz, child in remaining:
+            if total_bytes <= max_bytes:
+                break
+            try:
+                shutil.rmtree(child)
+                total_bytes -= sz
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _move_file_dirfd_or_exdev(src_fd: int, dst_fd: int, name: str, src_path: Path, dst_path: Path) -> None:
+    """Rename a regular file using dir_fds (TOCTOU-safe), falling back safely on cross-device EXDEV."""
+    try:
+        os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    # Cross-filesystem fallback: open src via src_fd with O_NOFOLLOW, copy to dst_fd O_EXCL, fsync, verify size, unlink
+    in_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=src_fd)
+    try:
+        st_in = os.fstat(in_fd)
+        if not stat.S_ISREG(st_in.st_mode):
+            raise ValueError("Source is not a regular file")
+        out_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dst_fd)
+        try:
+            written = 0
+            while True:
+                chunk = os.read(in_fd, 256 * 1024)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(out_fd, view)
+                    view = view[n:]
+                written += len(chunk)
+            os.fsync(out_fd)
+            if written != st_in.st_size:
+                raise OSError("Short copy during EXDEV trash move")
+        except Exception:
+            try:
+                os.unlink(name, dir_fd=dst_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(out_fd)
+    finally:
+        os.close(in_fd)
+    os.unlink(name, dir_fd=src_fd)
+
+
+def _move_dir_dirfd_or_exdev(src_fd: int, dst_fd: int, name: str, src_path: Path, dst_path: Path) -> None:
+    """Rename a companion directory using dir_fds, falling back safely on EXDEV without following symlinks."""
+    try:
+        os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    shutil.copytree(src_path, dst_path, symlinks=True)
+    shutil.rmtree(src_path)
+
+
+def trash_claude_session(
+    *,
+    claude_session_id: str,
+    trash_root: Path,
+    projects_root: Path | None = None,
+    entry_path: Path | None = None,
+    cwd: str = "",
+    title: str = "",
+    forked_from: str = "",
+    watch_id: str = "",
+    allow_missing: bool = False,
+    max_age_days: int = 30,
+    max_bytes: int = 512 * 1024 * 1024,
+) -> tuple[bool, str, Path | None]:
+    """TOCTOU-safe soft-delete moving `<uuid>.jsonl` (+ companion `<uuid>/`) into `~/.claude-watch/trash/`.
+
+    Returns `(ok, status_code, slot_dir)`:
+      - `(True, "trashed", slot_dir)` when moved cleanly
+      - `(True, "trashed_recreated", slot_dir)` if moved but file reappeared immediately
+      - `(True, "no_file", None)` when `allow_missing=True` and no `.jsonl` exists yet
+      - `(False, "<error_code>", None)` on safety/permission/IO refusal
+    """
+    sid = (claude_session_id or "").strip()
+    if not is_canonical_uuid(sid):
+        return False, "session_protected", None
+    if forked_from and sid == forked_from.strip():
+        return False, "session_protected", None
+
+    proot_raw = projects_root or (Path.home() / ".claude" / "projects")
+    if not proot_raw.exists():
+        return (True, "no_file", None) if allow_missing else (False, "session_not_found", None)
+    proot = Path(os.path.realpath(proot_raw))
+    if not proot.is_dir():
+        return False, "session_not_found", None
+
+    # Resolve target project directory name without following symlinks inside proot
+    proj_dirname = ""
+    if entry_path is not None:
+        if entry_path.name != f"{sid}.jsonl":
+            return False, "session_protected", None
+        try:
+            pst = os.lstat(entry_path.parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                return False, "session_protected", None
+            parent_real = Path(os.path.realpath(entry_path.parent))
+            if parent_real.parent != proot:
+                return False, "session_protected", None
+        except OSError:
+            return False, "session_protected", None
+        proj_dirname = entry_path.parent.name
+    else:
+        found_dirs: list[str] = []
+        try:
+            for pchild in proot.iterdir():
+                try:
+                    pst = os.lstat(pchild)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                    continue
+                cand = pchild / f"{sid}.jsonl"
+                if os.path.lexists(cand):
+                    found_dirs.append(pchild.name)
+        except OSError:
+            return False, "trash_failed", None
+        if not found_dirs:
+            return (True, "no_file", None) if allow_missing else (False, "session_not_found", None)
+        if len(found_dirs) > 1:
+            return False, "session_protected", None
+        proj_dirname = found_dirs[0]
+
+    if not proj_dirname or "/" in proj_dirname or proj_dirname in (".", ".."):
+        return False, "session_protected", None
+
+    # Ensure ~/.claude-watch/trash exists with 0o700 and is NOT a symlink
+    if os.path.islink(trash_root):
+        return False, "trash_failed", None
+    old_umask = os.umask(0o077)
+    try:
+        trash_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(trash_root, 0o700)
+    except OSError:
+        return False, "trash_failed", None
+    finally:
+        os.umask(old_umask)
+    try:
+        tst = os.lstat(trash_root)
+        if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode):
+            return False, "trash_failed", None
+    except OSError:
+        return False, "trash_failed", None
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    proot_fd: int | None = None
+    proj_fd: int | None = None
+    dst_fd: int | None = None
+    slot_dir: Path | None = None
+    companion_moved = False
+    jsonl_name = f"{sid}.jsonl"
+
+    try:
+        proot_fd = os.open(str(proot), dir_flags)
+        proj_fd = os.open(proj_dirname, dir_flags, dir_fd=proot_fd)
+
+        # Verify target .jsonl via proj_fd (strictly regular file, owned by EUID, nlink == 1, non-symlink)
+        try:
+            jst = os.stat(jsonl_name, dir_fd=proj_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return (True, "no_file", None) if allow_missing else (False, "session_not_found", None)
+        if not stat.S_ISREG(jst.st_mode) or jst.st_nlink != 1:
+            return False, "session_protected", None
+        if hasattr(os, "geteuid") and jst.st_uid != os.geteuid():
+            return False, "session_protected", None
+
+        # Check optional companion `<uuid>/` directory via proj_fd
+        has_companion = False
+        try:
+            cst = os.stat(sid, dir_fd=proj_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(cst.st_mode):
+                return False, "session_protected", None
+            if hasattr(os, "geteuid") and cst.st_uid != os.geteuid():
+                return False, "session_protected", None
+            has_companion = True
+        except FileNotFoundError:
+            has_companion = False
+
+        # Allocate unique 0o700 slot directory inside trash_root
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for attempt in range(10):
+            slot_name = f"{stamp}_{sid}" if attempt == 0 else f"{stamp}_{sid}_{attempt}"
+            cand_slot = trash_root / slot_name
+            try:
+                os.mkdir(cand_slot, 0o700)
+                slot_dir = cand_slot
+                break
+            except FileExistsError:
+                continue
+        if slot_dir is None:
+            return False, "trash_failed", None
+
+        dst_proj_dir = slot_dir / proj_dirname
+        os.mkdir(dst_proj_dir, 0o700)
+        dst_fd = os.open(str(dst_proj_dir), dir_flags)
+
+        # Commit-order move: companion dir first, .jsonl second (rollback companion if .jsonl fails!)
+        if has_companion:
+            _move_dir_dirfd_or_exdev(proj_fd, dst_fd, sid, proot / proj_dirname / sid, dst_proj_dir / sid)
+            companion_moved = True
+        try:
+            _move_file_dirfd_or_exdev(proj_fd, dst_fd, jsonl_name, proot / proj_dirname / jsonl_name, dst_proj_dir / jsonl_name)
+        except Exception:
+            if companion_moved:
+                try:
+                    _move_dir_dirfd_or_exdev(dst_fd, proj_fd, sid, dst_proj_dir / sid, proot / proj_dirname / sid)
+                except Exception:
+                    pass
+            try:
+                shutil.rmtree(slot_dir, ignore_errors=True)
+            except Exception:
+                pass
+            return False, "trash_failed", None
+
+        # Write recoverable meta.json with O_EXCL + 0o600
+        orig_jsonl = str(proot / proj_dirname / jsonl_name)
+        orig_dir = str(proot / proj_dirname / sid) if has_companion else ""
+        restore_parts = [f"mv {shlex.quote(str(dst_proj_dir / jsonl_name))} {shlex.quote(orig_jsonl)}"]
+        if has_companion:
+            restore_parts.append(f"mv {shlex.quote(str(dst_proj_dir / sid))} {shlex.quote(orig_dir)}")
+        meta = {
+            "claude_session_id": sid,
+            "project_dir": proj_dirname,
+            "original_jsonl": orig_jsonl,
+            "original_companion_dir": orig_dir,
+            "cwd": cwd,
+            "title": title,
+            "deleted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "forked_from": forked_from,
+            "watch_id": watch_id,
+            "restore_cmd": " && ".join(restore_parts),
+        }
+        meta_fd = os.open(str(slot_dir / "meta.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(meta_fd, "w", encoding="utf-8") as mf:
+                json.dump(meta, mf, indent=2)
+                mf.write("\n")
+                mf.flush()
+                os.fsync(mf.fileno())
+        except Exception:
+            pass
+
+        # Detect if another process recreated the file at the original path right after rename
+        recreated = False
+        try:
+            os.stat(jsonl_name, dir_fd=proj_fd, follow_symlinks=False)
+            recreated = True
+        except FileNotFoundError:
+            recreated = False
+
+        prune_trash_dir(trash_root, max_age_days=max_age_days, max_bytes=max_bytes)
+        return True, ("trashed_recreated" if recreated else "trashed"), slot_dir
+    except OSError as exc:
+        if slot_dir is not None and not companion_moved:
+            shutil.rmtree(slot_dir, ignore_errors=True)
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return False, "session_protected", None
+        if exc.errno == errno.ENOENT:
+            return (True, "no_file", None) if allow_missing else (False, "session_not_found", None)
+        return False, "trash_failed", None
+    finally:
+        for fd in (dst_fd, proj_fd, proot_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def _sanitize_title(raw: str, fallback: str) -> str:
@@ -593,6 +992,7 @@ def list_recent_conversations(
             mtime=mtime,
             age_label=age,
             is_open_elsewhere=is_open,
+            path=path,
         )
         if dedupe:
             tkey = (real_cwd, title.casefold())
@@ -932,6 +1332,7 @@ def spawn_managed_watch_session(
         master_fd=master_fd,
         cfg_dir=cfg_dir,
         claude_session_id=effective_claude_sid,
+        forked_from=(resume_claude_sid if fork_session else ""),
     )
     managed.start_drain_thread()
     return managed

@@ -25,6 +25,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from claude_watch.crypto import CanonicalizationError, canonical_args_sha256
+from claude_watch.hooks import is_safe_claude_runtime_path, strip_safe_claude_bash_refs
 
 
 class Tier(str, Enum):
@@ -642,7 +643,7 @@ _DANGEROUS_MCP_KEYWORDS = frozenset({
 # Highly dangerous Bash base executables (always excluded from auto-allow)
 _DANGEROUS_BASH_CMDS = frozenset({
     "rm", "rmdir", "unlink", "shred", "wipefs", "dd", "fdisk", "sfdisk", "parted",
-    "mount", "umount", "losetup", "truncate",
+    "umount", "losetup", "truncate",
     "sudo", "su", "doas", "pkexec", "chown", "chgrp", "passwd", "useradd", "usermod", "userdel", "visudo",
     "shutdown", "reboot", "poweroff", "halt", "init", "telinit",
     "killall", "pkill", "iptables", "ip6tables", "nft", "ufw", "firewall-cmd",
@@ -655,7 +656,7 @@ _DANGEROUS_BASH_SUBSTR_RE = re.compile(
     r"|(?:^|[/\s\"'=~:;<>(){},`])(?:[^\s\"';&|<>(){},`/]*\.(?:pem|key|p12|pfx|jks|keystore))(?=$|\s|[\"';&|<>(){},`])"
     r"|(?:\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b)"
     r"|(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|pathlib\.Path[^\n]*\.unlink|rimraf|fs\.rmSync|fs\.unlinkSync)"
-    r"|(?:>\s*>\s*|>\s*)(?:/etc/|/usr/|/bin/|/sbin/|/boot/|/dev/|/sys/|/proc/|/var/|~/\.|\$HOME/\.)",
+    r"|(?:>\s*>\s*|>\s*)(?:/etc/|/usr/|/bin/|/sbin/|/boot/|/dev/(?!null\b)|/sys/|/proc/|/var/|~/\.|\$HOME/\.)",
     re.IGNORECASE,
 )
 
@@ -730,7 +731,7 @@ def is_dangerous_bash_command(cmd: str) -> tuple[bool, str]:
         return True, "empty_command"
     if "\x00" in cmd:
         return True, "null_byte"
-    if _DANGEROUS_BASH_SUBSTR_RE.search(cmd):
+    if _DANGEROUS_BASH_SUBSTR_RE.search(strip_safe_claude_bash_refs(cmd)):
         return True, "sensitive_or_destructive_pattern"
     if _PIPE_TO_SHELL_RE.search(cmd):
         return True, "pipe_to_shell"
@@ -754,7 +755,12 @@ def is_dangerous_bash_command(cmd: str) -> tuple[bool, str]:
         if exe in _DANGEROUS_BASH_CMDS or exe.startswith("mkfs"):
             return True, f"dangerous_cmd:{exe}"
 
-        if exe == "chmod":
+        if exe == "mount":
+            # Read-only `mount` (no args or `-l`/`--show-labels`) merely lists mounts; mutating mount is dangerous
+            if rest and not all(a in ("-l", "--show-labels") for a in rest):
+                return True, "dangerous_cmd:mount"
+
+        elif exe == "chmod":
             for a in rest:
                 if a in ("-R", "--recursive") or "777" in a or "+s" in a or "u+s" in a or "g+s" in a:
                     return True, "dangerous_chmod"
@@ -1042,6 +1048,30 @@ def match_local_auto_allow(
         raw_path = tool_input.get("file_path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return False, "", None
+
+        # In allow_unless_dangerous mode, allow Claude Code's own auto-memory Markdown writes under ~/.claude/projects/*/memory/*.md
+        if overrides.mode == "allow_unless_dangerous" and is_safe_claude_runtime_path(
+            raw_path,
+            cwd=str(hook_cwd) if hook_cwd else str(worktree_root),
+            for_write=True,
+        ):
+            try:
+                canonical_args_sha256(tool_input, max_bytes=max_input_bytes)
+                mem_root = Path(os.path.realpath(Path.home() / ".claude" / "projects"))
+                resolved_mem, rel_mem, _inode = resolve_confined_path(
+                    raw_path,
+                    mem_root,
+                    hook_cwd=None,
+                    allow_missing_leaf=(tool_name == "Write"),
+                    reject_symlinks=True,
+                    reject_hardlinks=True,
+                )
+                _added, removed, _is_ow = _compute_line_deltas(tool_name, tool_input, resolved_mem)
+                if removed >= 0:
+                    return True, "local_policy_claude_memory", f".claude/projects/{rel_mem}"
+            except (CanonicalizationError, ValueError, OSError):
+                return False, "", None
+
         try:
             canonical_args_sha256(tool_input, max_bytes=max_input_bytes)
             resolved, rel_posix, _inode = resolve_confined_path(

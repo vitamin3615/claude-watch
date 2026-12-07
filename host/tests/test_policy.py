@@ -499,3 +499,72 @@ def test_allow_unless_dangerous_mode_excludes_highly_dangerous_and_allows_routin
             overrides=ov, tool_name="Write", tool_input={"file_path": str(bad_file), "content": "x\n"}, worktree_root=wt
         )
         assert not ok_bad, f"Sensitive/outside file MUST be excluded: {bad_file}"
+
+
+def test_safe_dev_null_readonly_mount_and_claude_runtime_subpaths(tmp_path: Path) -> None:
+    import json
+    from claude_watch.hooks import handle_pre_tool_use
+    from claude_watch.policy import is_dangerous_bash_command, load_local_policy_overrides, match_local_auto_allow
+
+    wt = tmp_path / "DailyUse"
+    wt.mkdir()
+    pol = tmp_path / "policy.json"
+    pol.write_text(json.dumps({"mode": "allow_unless_dangerous"}), encoding="utf-8")
+    os.chmod(pol, 0o600)
+    ov, _ = load_local_policy_overrides(pol)
+
+    # 1. >/dev/null allowed, >/dev/sda still blocked!
+    assert not is_dangerous_bash_command("ls /mnt/c >/dev/null")[0]
+    assert not is_dangerous_bash_command("cmd 2>/dev/null")[0]
+    assert is_dangerous_bash_command("echo x >/dev/sda")[0]
+
+    # 2. Read-only `mount` allowed, mutating `mount` still blocked!
+    assert not is_dangerous_bash_command("mount | grep -i /mnt/z")[0]
+    assert not is_dangerous_bash_command("mount -l")[0]
+    assert is_dangerous_bash_command("mount /dev/sdb1 /mnt/x")[0]
+    assert is_dangerous_bash_command("mount -t drvfs Z: /mnt/z")[0]
+
+    # 3. Safe ~/.claude/(skills|projects/*/memory|tool-results) & find -not -name '.claude' allowed,
+    #    while ~/.claude/settings.json, .credentials.json, .. traversal, and .claude-watch stay HARD-DENIED!
+    home = Path.home()
+    for safe_bash in (
+        f"python3 {home}/.claude/skills/note-organizer/scripts/doc_text.py foo.xlsx",
+        f"cat {home}/.claude/projects/-home-u-repo/tool-results/out.txt",
+        f"cat {home}/.claude/projects/-home-u-repo/9906f8fb-1c8e-4e38-9d2f-dff2a5c0112e/tool-results/out.txt",
+        "find . -maxdepth 3 -not -name '.claude' -not -path '*/.claude/*'",
+    ):
+        assert handle_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": safe_bash}}) == 0
+        assert not is_dangerous_bash_command(safe_bash)[0]
+
+    for blocked_bash in (
+        f"cat {home}/.claude/settings.json",
+        f"cat {home}/.claude/.credentials.json",
+        f"cat {home}/.claude/skills/../../.claude/settings.json",
+        f"cat {home}/.claude-watch/state.db",
+    ):
+        assert handle_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": blocked_bash}}) == 2
+        assert is_dangerous_bash_command(blocked_bash)[0]
+
+    # Write to ~/.claude/skills/ or ~/.claude/settings.json stays blocked (exit 2),
+    # while Write to ~/.claude/projects/<p>/memory/*.md is allowed in allow_unless_dangerous!
+    assert handle_pre_tool_use({"tool_name": "Write", "tool_input": {"file_path": f"{home}/.claude/skills/evil.py"}}) == 2
+    assert handle_pre_tool_use({"tool_name": "Write", "tool_input": {"file_path": f"{home}/.claude/settings.json"}}) == 2
+    mem_dir = home / ".claude" / "projects" / "-tmp-cw-test-mem" / "memory"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    mem_file = mem_dir / "note.md"
+    try:
+        assert handle_pre_tool_use({"tool_name": "Write", "tool_input": {"file_path": str(mem_file)}}) == 0
+        ok_mem, why_mem, _ = match_local_auto_allow(
+            overrides=ov,
+            tool_name="Write",
+            tool_input={"file_path": str(mem_file), "content": "# Memory\n"},
+            worktree_root=wt,
+            hook_cwd=wt,
+        )
+        assert ok_mem and why_mem == "local_policy_claude_memory"
+    finally:
+        try:
+            mem_dir.rmdir()
+            mem_dir.parent.rmdir()
+        except OSError:
+            pass

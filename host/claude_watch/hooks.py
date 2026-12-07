@@ -29,6 +29,71 @@ SENSITIVE_BASH_RE = re.compile(
     r"|(?:/etc/claude-code|id_rsa|id_ed25519|id_ecdsa)",
     re.IGNORECASE,
 )
+# Safe runtime ~/.claude/ subpaths & explicit find/grep exclusion patterns stripped before SENSITIVE_BASH_RE
+_SAFE_CLAUDE_BASH_SUBPATH_RE = re.compile(
+    r"(?:/home/[^/\s\"'`;&|<>()]+|~|\$HOME)/\.claude/(?:skills(?:/[^\s\"'`;&|<>()]*)?|projects/(?:[^/\s\"'`;&|<>()]+/){1,2}(?:memory|tool-results)(?:/[^\s\"'`;&|<>()]*)?)",
+)
+_SAFE_CLAUDE_EXCLUDE_FLAG_RE = re.compile(
+    r"(?:-(?:not|!)\s+-(?:i?name|i?path)\s+['\"]?(?:\*/)?\.claude(?:/\*|\*)?['\"]?|\\\.claude)",
+)
+
+
+def strip_safe_claude_bash_refs(cmd: str) -> str:
+    """Remove strictly safe ~/.claude/(skills|projects/*/memory|tool-results) refs (no '..') and find/grep exclusions."""
+    def _clean_subpath(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if ".." in tok or ".claude-watch" in tok.casefold():
+            return tok
+        return "/__safe_claude_runtime__"
+
+    cleaned = _SAFE_CLAUDE_BASH_SUBPATH_RE.sub(_clean_subpath, cmd)
+    cleaned = _SAFE_CLAUDE_EXCLUDE_FLAG_RE.sub("__safe_exclude__", cleaned)
+    return cleaned
+
+
+def is_safe_claude_runtime_path(raw_val: str, *, cwd: str = "", for_write: bool = False) -> bool:
+    """Allow safe non-secret ~/.claude/(skills|projects/*/memory|tool-results) paths without '..' or symlink escape."""
+    expanded = os.path.expanduser(os.path.expandvars(raw_val)).replace("\\", "/")
+    if ".." in Path(expanded).parts:
+        return False
+    try:
+        claude_root = os.path.realpath(str(Path.home() / ".claude")).replace("\\", "/")
+        candidate = expanded if os.path.isabs(expanded) else (os.path.join(cwd, expanded) if cwd else expanded)
+        if os.path.lexists(candidate):
+            real_target = os.path.realpath(candidate).replace("\\", "/")
+        else:
+            parent = os.path.dirname(candidate)
+            if not parent:
+                return False
+            real_target = os.path.join(os.path.realpath(parent), os.path.basename(candidate)).replace("\\", "/")
+    except OSError:
+        return False
+
+    if not _is_under_dir(real_target, claude_root):
+        return False
+    rel = real_target[len(claude_root):].lstrip("/")
+    parts = [seg for seg in rel.split("/") if seg]
+    if not parts:
+        return False
+    # Never allow secret basenames even inside safe runtime folders
+    for seg in parts:
+        if any(fnmatch.fnmatch(seg.casefold(), pat.casefold()) for pat in SECRET_BASENAME_GLOBS):
+            return False
+    if for_write:
+        # Writes under ~/.claude/ allowed ONLY for Claude Code's own auto-memory Markdown files
+        return (
+            len(parts) >= 4
+            and parts[0] == "projects"
+            and parts[2] == "memory"
+            and parts[-1].casefold().endswith(".md")
+        )
+    if parts[0] == "skills":
+        return True
+    if len(parts) >= 3 and parts[0] == "projects" and parts[2] in ("memory", "tool-results"):
+        return True
+    if len(parts) >= 4 and parts[0] == "projects" and parts[3] == "tool-results":
+        return True
+    return False
 # Hard exit-2 secret basenames (always denied even at desk); softer *secret*/*credentials*
 # patterns are left to policy.py Tier 2 so legitimate code like secret_manager.py is usable.
 SECRET_BASENAME_GLOBS = (
@@ -322,15 +387,18 @@ def handle_pre_tool_use(payload: dict[str, Any], sock_path: Path | None = None) 
         if _is_force_push_command(cmd):
             sys.stderr.write("Blocked by Claude Watch PreToolUse policy: force git push is denied.\n")
             return 2
-        if SENSITIVE_BASH_RE.search(cmd):
+        if SENSITIVE_BASH_RE.search(strip_safe_claude_bash_refs(cmd)):
             sys.stderr.write("Blocked by Claude Watch PreToolUse policy: sensitive credential path referenced.\n")
             return 2
     else:
         # Check Glob's `pattern` as a path glob, but NOT Grep's regex `pattern` (so searching code for "secret" works!)
         keys = ("file_path", "path", "notebook_path", "glob", "pattern") if tool_name == "Glob" else ("file_path", "path", "notebook_path", "glob")
+        for_write = tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit")
         for key in keys:
             val = tool_input.get(key)
             if isinstance(val, str) and val and _path_hits_secret(val, cwd=cwd):
+                if is_safe_claude_runtime_path(val, cwd=cwd, for_write=for_write):
+                    continue
                 sys.stderr.write(f"Blocked by Claude Watch PreToolUse policy: sensitive path/pattern ({key})\n")
                 return 2
 

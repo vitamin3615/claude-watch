@@ -33,23 +33,19 @@ Talk directly to Claude Code from your wrist anywhere (home Wi-Fi, work, or LTE)
 - *(Optional for NVIDIA GPU acceleration)* CUDA drivers available to Python (`faster-whisper` auto-detects CUDA float16 and falls back to CPU int8 automatically)
 - *(Optional — only if building the Watch APK from source)* **JDK 21**, **Gradle 8.11+**, and **Android SDK Platform 35** (`ANDROID_HOME`)
 
-### Step 1: Clone & Install the Host Bridge
+### Step 1: Clone & Install the Self-Contained Host Runtime
 
 ```bash
 git clone https://github.com/vitamin3615/claude-watch.git
 cd claude-watch
 
-# Create isolated Python venv and install host bridge + local Whisper STT + test tools
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e "./host[speech,dev]"
-
-# Verify host tests pass
-.venv/bin/pytest -v host/tests
-
-# Verify Cloudflare Relay tests pass (Node 22+)
-(cd relay && npm test)
+# Recommended: installs a standalone, repo-independent runtime into ~/.local/share/claude-watch,
+# builds cw_md_hook, installs ~/.local/bin/{cw,claude-watch-*}, and configures systemd --user.
+# After Step 2 (deploying your Relay), you can freely delete the cloned folder!
+./host/scripts/install_host.sh
 ```
+
+*(Prefer a dev/editable checkout to run tests? Use `python3 -m venv .venv && .venv/bin/pip install -e "./host[speech,dev]" && .venv/bin/pytest -v host/tests && (cd relay && npm test)`.)*
 
 *(Note: `claude-watch` defaults to `--tts-mode watch`, using the Galaxy Watch's built-in TTS engine so you do **not** need any PC TTS models. Local Piper audio via `./host/scripts/setup_speech.sh` is optional.)*
 
@@ -59,7 +55,7 @@ This lets your Watch connect from **anywhere** (home, office, LTE, Wi-Fi) withou
 
 ```bash
 # 1. Generate a random room ID and 32-byte gate secret (~/.claude-watch/relay.json, mode 0600)
-.venv/bin/python3 host/scripts/setup_relay.py --init
+claude-watch-relay --init
 
 # 2. Copy wrangler.toml to a gitignored local config and give it a random unguessable worker name
 cd relay
@@ -72,18 +68,23 @@ npx wrangler login
 npx wrangler secret put RELAY_GATE_SECRET --config wrangler.local.toml   # paste Gate Secret from step 1
 npx wrangler deploy --config wrangler.local.toml                         # note the https://<worker>.workers.dev URL
 
-# 4. Save your deployed Relay URL into ~/.claude-watch/relay.json
+# 4. Save your deployed Relay URL into ~/.claude-watch/relay.json and restart the daemon
 cd ..
-.venv/bin/python3 host/scripts/setup_relay.py --relay-url wss://<your-worker>.workers.dev
+claude-watch-relay --relay-url wss://<your-worker>.workers.dev
+systemctl --user restart claude-watch.service
 ```
 
-*(Keep `~/.claude-watch/relay.json` and `relay/wrangler.local.toml` strictly private — both are gitignored.)*
+*(Keep `~/.claude-watch/relay.json` and `relay/wrangler.local.toml` strictly private — both are gitignored. Once installed via `install_host.sh`, you can delete the cloned `claude-watch` folder anytime; to upgrade later, re-clone and re-run `./host/scripts/install_host.sh`.)*
 
-### Step 3: Run as a Persistent Background Service (`systemd --user`)
+### Step 3: Verify the Background Service (`systemd --user`)
 
-Running the host bridge as a `systemd --user` service keeps Claude Watch always online — even when you close your terminal/IDE — and lazy-loads Whisper on first speech turn (**0 MB idle GPU VRAM**).
+`install_host.sh` automatically creates/updates `~/.config/systemd/user/claude-watch.service` pointing at `~/.local/share/claude-watch` (preserving any custom `Environment=` entries such as corporate CA bundles) and enables it — keeping Claude Watch online even when you close your terminal/IDE, with lazy-loaded Whisper (**0 MB idle GPU VRAM**):
 
-1. Create `~/.config/systemd/user/claude-watch.service` (replace `<PATH_TO_REPO>` and your `PATH` if using `nvm`):
+```bash
+systemctl --user status claude-watch.service
+```
+
+If you need to customize `PATH` or add corporate TLS inspection CA variables (e.g. Zscaler), edit `~/.config/systemd/user/claude-watch.service` and run `systemctl --user daemon-reload && systemctl --user restart claude-watch.service`:
 
 ```ini
 [Unit]
@@ -92,7 +93,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=<PATH_TO_REPO>
+WorkingDirectory=%h/.local/share/claude-watch
 # Include your Node/nvm bin dir so the daemon can spawn `claude` CLI directly:
 Environment="PATH=/home/<USER>/.nvm/versions/node/<NODE_VER>/bin:/home/<USER>/.local/bin:/usr/local/bin:/usr/bin:/bin"
 # Optional: if behind a corporate TLS inspection proxy (e.g. Zscaler), point to your combined CA bundle:
@@ -100,7 +101,7 @@ Environment="PATH=/home/<USER>/.nvm/versions/node/<NODE_VER>/bin:/home/<USER>/.l
 # Environment="CURL_CA_BUNDLE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
 # Environment="SSL_CERT_FILE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
 # Environment="REQUESTS_CA_BUNDLE=/home/<USER>/ca_certs/combined-ca-bundle.pem"
-ExecStart=<PATH_TO_REPO>/.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765
+ExecStart=%h/.local/share/claude-watch/.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
@@ -109,24 +110,17 @@ TimeoutStopSec=10
 WantedBy=default.target
 ```
 
-2. Enable and start the daemon:
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now claude-watch.service
-systemctl --user status claude-watch.service
-```
-
 *(On WSL2, ensure `systemd=true` is enabled in `/etc/wsl.conf`. To keep `claude-watch.service` running even after closing terminals/VS Code, run `loginctl enable-linger "$USER"` — and optionally register a user-level Windows logon task to keep WSL2 booted; note corporate EDR tools may flag headless scheduled tasks, so letting VS Code start WSL is a simpler alternative on managed work PCs. Inspect live logs anytime via `journalctl --user -u claude-watch.service -f` or `tail -f ~/.claude-watch/audit.jsonl`.)*
 
-*(Or run manually in a terminal instead of systemd: `.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765`.)*
+*(Or run manually in a terminal instead of systemd: `~/.local/share/claude-watch/.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765`.)*
 
-### Step 4: Optional `cw` Command for Coding Sessions
+### Step 4: Using `cw` and CLI Helpers
+
+`install_host.sh` installs `cw`, `claude-watch-pair`, `claude-watch-notify`, `claude-watch-relay`, and `claude-watch-revoke` into `~/.local/bin/`:
 
 - **Chat mode (automatic):** Just speak from your Watch — if no session is open, the daemon auto-spawns a clean Chat session in an empty sandbox folder (`~/claude-watch-chat-empty`) so stray repo files never leak into casual Q&A.
-- **Coding mode (`cw`):** Symlink `host/scripts/cw` onto your `PATH` so you can launch any project terminal with Watch voice control + full PC MCP/plugin inheritance:
+- **Coding mode (`cw`):** Launch any project terminal with Watch voice control + full PC MCP/plugin inheritance:
   ```bash
-  ln -sf "$(pwd)/host/scripts/cw" ~/.local/bin/cw
   cd /path/to/your/project
   cw
   ```

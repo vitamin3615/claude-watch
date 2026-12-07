@@ -288,3 +288,22 @@ def test_list_recent_conversations_dedupe_preserves_path_on_open_override(tmp_pa
     assert deduped[0].claude_session_id == sid_open
     assert deduped[0].is_open_elsewhere is True
     assert deduped[0].path == p_open
+
+
+def test_resolve_md_helper_finds_venv_bin_in_non_editable_install(tmp_path: Path, monkeypatch) -> None:
+    from claude_watch import sessions as sess_mod
+
+    fake_site_pkgs = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages"
+    fake_venv_bin = tmp_path / ".venv" / "bin"
+    fake_site_pkgs.mkdir(parents=True)
+    fake_venv_bin.mkdir(parents=True)
+    fake_py = fake_venv_bin / "python3"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    md_bin = fake_venv_bin / "cw_md_hook"
+    md_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    md_bin.chmod(0o755)
+
+    monkeypatch.delenv("CLAUDE_WATCH_MD_HELPER", raising=False)
+    found = sess_mod._resolve_md_helper(fake_site_pkgs, str(fake_py))
+    assert found == str(md_bin)

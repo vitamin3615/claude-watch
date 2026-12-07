@@ -56,7 +56,9 @@ CW_HOME="${CLAUDE_WATCH_HOME:-$HOME/.claude-watch}"
 CW_RUN="${CLAUDE_WATCH_RUN_DIR:-$HOME/.claude-watch-run}"
 
 MD_HELPER="$SCRIPT_DIR/cw_md_hook"
-if [[ ( ! -x "$MD_HELPER" || "$SCRIPT_DIR/cw_md_hook.c" -nt "$MD_HELPER" ) && -f "$SCRIPT_DIR/cw_md_hook.c" ]] && command -v gcc >/dev/null 2>&1; then
+if [[ ! -x "$MD_HELPER" && -x "$(dirname "$PYTHON_BIN")/cw_md_hook" ]]; then
+  MD_HELPER="$(dirname "$PYTHON_BIN")/cw_md_hook"
+elif [[ ( ! -x "$MD_HELPER" || "$SCRIPT_DIR/cw_md_hook.c" -nt "$MD_HELPER" ) && -f "$SCRIPT_DIR/cw_md_hook.c" ]] && command -v gcc >/dev/null 2>&1; then
   TMP_BIN="${MD_HELPER}.tmp.$$"
   if gcc -O2 -Wall -Wextra -o "$TMP_BIN" "$SCRIPT_DIR/cw_md_hook.c" 2>/dev/null; then
     mv -f "$TMP_BIN" "$MD_HELPER"

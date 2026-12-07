@@ -366,6 +366,24 @@ def _resolve_watch_python_bin(host_dir: Path) -> str:
     raise RuntimeError("claude-watch venv missing — restore repo & restart daemon")
 
 
+def _resolve_md_helper(host_dir: Path, python_bin: str) -> str:
+    """Locate the compiled `cw_md_hook` helper across both wheel (.venv/bin) and repo checkouts."""
+    candidates: list[str] = []
+    env_md = (os.environ.get("CLAUDE_WATCH_MD_HELPER") or "").strip()
+    if env_md:
+        candidates.append(env_md)
+    if python_bin:
+        candidates.append(str(Path(python_bin).parent / "cw_md_hook"))
+    candidates.append(str(host_dir / "scripts" / "cw_md_hook"))
+    which_md = shutil.which("cw_md_hook")
+    if which_md:
+        candidates.append(which_md)
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
 def query_claude_agents_checked(max_age_s: float = 5.0) -> tuple[list[dict[str, Any]], bool]:
     """Query `claude agents --json` with short TTL cache; returns (agents, ok)."""
     global _AGENTS_CACHE_TS, _AGENTS_CACHE_DATA, _AGENTS_CACHE_OK
@@ -1294,7 +1312,7 @@ def spawn_managed_watch_session(
 
     host_dir = Path(__file__).resolve().parents[1]
     python_bin = _resolve_watch_python_bin(host_dir)
-    md_helper = str(host_dir / "scripts" / "cw_md_hook")
+    md_helper = _resolve_md_helper(host_dir, python_bin)
 
     short_tag = uuid.uuid4().hex[:8]
     watch_session_id = watch_session_id or f"cw-{short_tag}"

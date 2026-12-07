@@ -197,8 +197,7 @@ adb install -r claude-watch-v1.2.0.apk   # or wear-debug.apk if built from sourc
 
 1. On your **Server PC**, start a 5-minute pairing window:
    ```bash
-   cd <PATH_TO_REPO>
-   .venv/bin/python3 host/scripts/pair_watch.py --ttl 300
+   claude-watch-pair --ttl 300
    ```
    It prints your **Relay WSS URL**, **Relay Gate Key**, **6-Digit Pair Code**, and **80-bit Host Fingerprint**.
 
@@ -222,7 +221,7 @@ You only need to do this **once**. From then on, Claude Watch reconnects automat
 1. **PC daemon online:** `systemctl --user is-active claude-watch.service` prints `active`, and `tail -n 5 ~/.claude-watch/audit.jsonl` shows `relay_connected`.
 2. **Watch connected:** Open **Claude Watch** → top session pill shows a green `●` dot (and **Settings `⚙`** shows `v1.2.0 (#14)`).
 3. **First voice turn:** Tap the center orb, say *"Hello, what can you help me with?"*, and tap again to send. *(The very first voice turn downloads the local Whisper speech model automatically — ~15–30 s once — then future turns transcribe in ~1 s.)*
-4. **Optional `ntfy` test:** If you configure `ntfy` below, `.venv/bin/python3 host/scripts/setup_notify.py --test` buzzes your phone/Watch with `"Task complete — check Watch"`.
+4. **Optional `ntfy` test:** If you configure `ntfy` below, `claude-watch-notify --test` buzzes your phone/Watch with `"Task complete — check Watch"`.
 
 ---
 
@@ -267,7 +266,7 @@ For multi-minute or multi-hour agent tasks:
 **One-time 2-minute setup (optional):**
 ```bash
 # 1. Generate a private 128-bit random topic in ~/.claude-watch/notify.json (mode 0600, gitignored)
-.venv/bin/python3 host/scripts/setup_notify.py --init
+claude-watch-notify --init
 
 # 2. On your Android phone: install the free 'ntfy' app (Google Play), tap '+', paste the topic, tap Subscribe.
 #    Leave "Use another server" OFF and "Instant delivery" OFF (Google Play ntfy uses FCM with zero battery drain).
@@ -275,7 +274,7 @@ For multi-minute or multi-hour agent tasks:
 #    (and enable 'Show alerts even when phone is in use'; keep the official 'Claude' phone app OFF).
 
 # 4. Verify end-to-end delivery (no daemon restart required):
-.venv/bin/python3 host/scripts/setup_notify.py --test
+claude-watch-notify --test
 ```
 *(Behind a corporate CA / Zscaler? Prefix `--test` with `SSL_CERT_FILE=/path/to/ca-bundle.pem`. For a self-hosted or token-protected `ntfy` server, pass `--server https://... --prompt-token` — tokens are prompted securely and never logged or passed via argv. Genuine Claude Watch pings **never** contain clickable links or action buttons.)*
 
@@ -318,6 +317,6 @@ By default (when `~/.claude-watch/policy.json` is absent), Claude Watch runs in 
   ```
 - **Lost Watch emergency kill switch:**
   ```bash
-  .venv/bin/python3 host/scripts/revoke_watch.py
+  claude-watch-revoke
   ```
   Then rotate your Relay secret (`cd relay && npx wrangler secret put RELAY_GATE_SECRET --config wrangler.local.toml`) and revoke remote sessions at https://claude.ai/settings if your phone was lost too.

@@ -1,8 +1,10 @@
-# Claude Watch v1.0.0
+# Claude Watch v1.1.0
 
 **Standalone Samsung Galaxy Watch (Wear OS 5/6) voice client + remote host bridge for local `claude` CLI.**
 
 Talk directly to Claude Code from your wrist anywhere (home Wi-Fi, work, or LTE) using your existing **Claude Pro / Max subscription** — with **zero Anthropic API keys**, **zero custom phone companion APK**, **zero Tailscale**, **zero PC TTS models**, and **no earbuds required**.
+
+> **Zero Android Build Tools Needed:** You do **not** need Java, Gradle, or Android Studio to use Claude Watch — just download the prebuilt secret-free APK from [GitHub Releases](https://github.com/vitamin3615/claude-watch/releases/latest) and install it onto your Galaxy Watch over Wi-Fi ADB!
 
 ---
 
@@ -26,14 +28,15 @@ Talk directly to Claude Code from your wrist anywhere (home Wi-Fi, work, or LTE)
 
 ### Prerequisites
 - **Linux or Windows WSL2 (Ubuntu 22.04/24.04)** with Python 3.11+, `gcc`, and `git`
-- **Node.js 22+** (e.g. via `nvm`) and **`claude` CLI** logged into your Claude Pro/Max account (`claude login`)
+- **Node.js 22+** (e.g. via `nvm`) and **`claude` CLI** logged into your Claude Pro/Max account (`claude login`) — run `claude` once inside any project folder you plan to use so Claude's trust dialog is accepted
+- **Samsung Galaxy Watch (Wear OS 5/6)** with a **Watch screen lock PIN/pattern** enabled (required by Android KeyStore hardware signing)
 - *(Optional for NVIDIA GPU acceleration)* CUDA drivers available to Python (`faster-whisper` auto-detects CUDA float16 and falls back to CPU int8 automatically)
-- *(For building the Watch APK)* **JDK 21**, **Gradle 8.11+**, and **Android SDK Platform 35** (`ANDROID_HOME`)
+- *(Optional — only if building the Watch APK from source)* **JDK 21**, **Gradle 8.11+**, and **Android SDK Platform 35** (`ANDROID_HOME`)
 
 ### Step 1: Clone & Install the Host Bridge
 
 ```bash
-git clone git@github.com:vitamin3615/claude-watch.git
+git clone https://github.com/vitamin3615/claude-watch.git
 cd claude-watch
 
 # Create isolated Python venv and install host bridge + local Whisper STT + test tools
@@ -114,7 +117,7 @@ systemctl --user enable --now claude-watch.service
 systemctl --user status claude-watch.service
 ```
 
-*(On WSL2, ensure `systemd=true` is enabled in `/etc/wsl.conf`. To inspect live logs anytime: `journalctl --user -u claude-watch.service -f` or `tail -f ~/.claude-watch/audit.jsonl`.)*
+*(On WSL2, ensure `systemd=true` is enabled in `/etc/wsl.conf`. To keep `claude-watch.service` running even after closing terminals/VS Code, run `loginctl enable-linger "$USER"` — and optionally register a user-level Windows logon task to keep WSL2 booted; note corporate EDR tools may flag headless scheduled tasks, so letting VS Code start WSL is a simpler alternative on managed work PCs. Inspect live logs anytime via `journalctl --user -u claude-watch.service -f` or `tail -f ~/.claude-watch/audit.jsonl`.)*
 
 *(Or run manually in a terminal instead of systemd: `.venv/bin/python3 -m claude_watch.daemon --bind-host 0.0.0.0 --port 8765`.)*
 
@@ -130,16 +133,21 @@ systemctl --user status claude-watch.service
 
 ---
 
-## Part 2 — Building the Galaxy Watch APK
+## Part 2 — Getting the Galaxy Watch APK
 
-### Option A: Clean Build (No Secrets Embedded)
+### Option A (Recommended — Fastest): Download Prebuilt APK from GitHub Releases
+No JDK, Gradle, or Android SDK required:
+1. Download **`claude-watch-v1.1.0.apk`** (clean, secret-free standalone Wear OS APK) from https://github.com/vitamin3615/claude-watch/releases/latest.
+2. Jump straight to **Part 3** below to install it onto your Galaxy Watch via `adb install -r claude-watch-v1.1.0.apk`.
+
+### Option B: Build Clean APK from Source (No Secrets Embedded)
 ```bash
 ./android/build_apks.sh
 # Runs :shared:test (crypto/E2EE/protocol tests) and builds:
 # android/wear/build/outputs/apk/debug/wear-debug.apk
 ```
 
-### Option B: Pre-Filled Build for Your Own Watch (Zero Typing on First Pair)
+### Option C: Build Pre-Filled APK for Your Own Watch (Zero Typing on First Pair)
 Before running `./android/build_apks.sh`, create the **gitignored** file `android/wear/local_pair.properties` using values from `~/.claude-watch/relay.json`:
 
 ```properties
@@ -184,7 +192,7 @@ No USB cable needed — Samsung Galaxy Watch uses ADB over Wi-Fi.
 Always use **`-r`** when upgrading so your Watch keeps its paired keys, Relay URL, and gate key:
 
 ```bash
-adb install -r wear-debug.apk
+adb install -r claude-watch-v1.1.0.apk   # or wear-debug.apk if built from source
 ```
 
 *(Tip: Turn **Wireless debugging** back OFF on the Watch when finished installing to save battery.)*
@@ -200,7 +208,7 @@ adb install -r wear-debug.apk
    ```
    It prints your **Relay WSS URL**, **Relay Gate Key**, **6-Digit Pair Code**, and **80-bit Host Fingerprint**.
 
-2. On your **Galaxy Watch**, open **Claude Watch** (make sure your Watch has a screen lock PIN/pattern enabled — required for hardware TEE signing).
+2. On your **Galaxy Watch**, open **Claude Watch** (ensure your Watch has a screen lock PIN/pattern enabled — required for hardware TEE signing — and grant **Microphone** and **Notifications** permissions when prompted).
 
 3. **Zero-Typing Shortcut via ADB (if Relay URL & Gate Key aren't pre-filled):**
    Tap each input box on the Watch so the cursor is inside it, then paste from your computer's terminal:
@@ -216,6 +224,12 @@ adb install -r wear-debug.apk
 
 You only need to do this **once**. From then on, Claude Watch reconnects automatically over Home LAN or Cloudflare Relay whenever you open it.
 
+### Quick 30-Second Verification Checklist
+1. **PC daemon online:** `systemctl --user is-active claude-watch.service` prints `active`, and `tail -n 5 ~/.claude-watch/audit.jsonl` shows `relay_connected`.
+2. **Watch connected:** Open **Claude Watch** → top session pill shows a green `●` dot (and **Settings `⚙`** shows `v1.1.0 (#13)`).
+3. **First voice turn:** Tap the center orb, say *"Hello, what can you help me with?"*, and tap again to send. *(The very first voice turn downloads the local Whisper speech model automatically — ~15–30 s once — then future turns transcribe in ~1 s.)*
+4. **Optional `ntfy` test:** If you configure `ntfy` below, `.venv/bin/python3 host/scripts/setup_notify.py --test` buzzes your phone/Watch with `"Task complete — check Watch"`.
+
 ---
 
 ## Part 5 — Watch Face Complication & Daily Use
@@ -230,10 +244,10 @@ You only need to do this **once**. From then on, Claude Watch reconnects automat
 - **Center Emblem (Orb):**
   - Tap once to speak (Push-to-Talk); tap again to send immediately.
   - Tap while Claude is speaking for `<20 ms` instant barge-in.
-- **Response Text Card:** Streams Claude's reply live on the home screen — tap to open the full **Response Reader** (scroll with rotating bezel or finger, with **Replay** and **Reply** buttons).
+- **Response Text Card:** Streams Claude's reply live on the home screen (isolated per session) — tap to open the full **Response Reader** (scroll with rotating bezel or finger, with **Replay**, **Reply**, and **Clear** buttons).
 - **Bottom Dock:**
   - **Live:** Hands-free continuous conversation mode (auto-sends on speech pause, waits for echo decay, silent haptic cue, then re-listens automatically).
-  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (e.g., `v1.0.1 (#11)`).
+  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (e.g., `v1.1.0 (#13)`).
 
 ### Why Watch Voice Speaks Only Part of the Full CLI / Web Reply
 Watch TTS is deliberately **speaker-first and concise** so a smartwatch doesn't read pages of markdown, tables, or code diffs aloud. Four Host-side rules control what gets spoken while the full reply stays in your PC terminal / web session:
@@ -253,21 +267,43 @@ Watch TTS is deliberately **speaker-first and concise** so a smartwatch doesn't 
 ### Long-Running Task Notifications (Option 1 + Optional Zero-Content `ntfy` Wake Ping)
 For multi-minute or multi-hour agent tasks:
 - **Under 5 minutes (Watch awake / wrist down):** The Watch screen turns off after 20 s to save OLED battery, while `PttForegroundService` (`MEDIA_PLAYBACK`, mic indicator cleared) keeps the E2EE link alive up to **5 minutes** so live speech, approval cards, and a DND-respecting `"Task complete"` notification arrive directly on your wrist.
-- **Over 5 minutes or Watch in Doze / offline (Optional 2-Minute `ntfy` Setup):** The Host waits up to 5 s for an end-to-end `notify_ack` from your Watch; if your Watch is asleep or offline, the Host sends a **strictly zero-content** HTTPS wake ping (`"Task complete — check Watch"`, `"Approval needed — check Watch"`, or `"Needs your attention — check Watch"` — **never** prompts, code, paths, repo names, or links) to your phone's `ntfy` app, which Samsung Galaxy Wearable mirrors straight to your Galaxy Watch over BLE with zero double-buzz.
+- **Over 5 minutes or Watch in Doze / offline (Optional 2-Minute `ntfy` Setup):** Claude Watch **always** gets first priority (up to an 8 s `notify_ack` window); only when your Watch is asleep or offline does the Host send a **strictly zero-content** HTTPS wake ping (`"Task complete — check Watch"`, `"Approval needed — check Watch"`, or `"Needs your attention — check Watch"` — **never** prompts, code, paths, repo names, or links) to your phone's `ntfy` app, which Samsung Galaxy Wearable mirrors straight to your Galaxy Watch over BLE with zero double-buzz.
 
 **One-time 2-minute setup (optional):**
 ```bash
 # 1. Generate a private 128-bit random topic in ~/.claude-watch/notify.json (mode 0600, gitignored)
 .venv/bin/python3 host/scripts/setup_notify.py --init
 
-# 2. On your Android phone: install the free 'ntfy' app, tap '+', paste the topic, tap Subscribe.
+# 2. On your Android phone: install the free 'ntfy' app (Google Play), tap '+', paste the topic, tap Subscribe.
+#    Leave "Use another server" OFF and "Instant delivery" OFF (Google Play ntfy uses FCM with zero battery drain).
 # 3. In Galaxy Wearable -> Watch settings -> Notifications -> App notifications -> turn ON 'ntfy'
-#    (and optionally enable 'Show alerts even when phone is in use').
+#    (and enable 'Show alerts even when phone is in use'; keep the official 'Claude' phone app OFF).
 
 # 4. Verify end-to-end delivery (no daemon restart required):
 .venv/bin/python3 host/scripts/setup_notify.py --test
 ```
 *(Behind a corporate CA / Zscaler? Prefix `--test` with `SSL_CERT_FILE=/path/to/ca-bundle.pem`. For a self-hosted or token-protected `ntfy` server, pass `--server https://... --prompt-token` — tokens are prompted securely and never logged or passed via argv. Genuine Claude Watch pings **never** contain clickable links or action buttons.)*
+
+### Optional Local Tool-Approval Policy (`~/.claude-watch/policy.json`, Mode `0600`)
+By default (when `~/.claude-watch/policy.json` is absent), Claude Watch runs in **`strict`** fail-closed mode: all external MCP tools and `Bash` require approval. For trusted personal setups, you can create a `0600` `~/.claude-watch/policy.json` (live-reloaded automatically — no daemon restart or Watch APK rebuild needed):
+
+- **Strict + Trusted Read-Only MCP / Notes:**
+  ```json
+  {
+    "mode": "strict",
+    "auto_allow_mcp_tools": ["mcp__plaud__get_*", "mcp__plaud__list_*", "mcp__plaud__read_*", "mcp__plaud__search_*"],
+    "auto_allow_note_extensions": [".md"],
+    "auto_allow_worktrees": ["/path/to/your/notes-repo"]
+  }
+  ```
+- **Personal `allow_unless_dangerous` mode (opt-in):** Auto-allows routine MCP tools, routine Bash (`pytest`, `python3`, `git status`/`diff`, `ls`, `mkdir`, etc.), and in-worktree edits while still excluding highly dangerous commands (`rm`, `sudo`, `chmod -R`/`777`, `git push`/`reset --hard`/`clean -f`, `curl|bash`, HTTP uploads, `ssh`/`scp`, destructive cloud/DB ops, `env`/`printenv`, system redirects, destructive/auth MCP actions, `CLAUDE.md`/`AGENTS.md`, dotfiles, and secret paths):
+  ```json
+  {
+    "mode": "allow_unless_dangerous",
+    "deny_mcp_tools": ["mcp__plaud__login", "mcp__plaud__logout"]
+  }
+  ```
+  *(Always enforce `chmod 600 ~/.claude-watch/policy.json` — files with looser permissions or symlinks are rejected fail-closed.)*
 
 ---
 

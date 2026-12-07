@@ -107,6 +107,10 @@ class HostConfig:
         return self.home_dir / "notify.json"
 
     @property
+    def policy_config_path(self) -> Path:
+        return self.home_dir / "policy.json"
+
+    @property
     def desk_presence_path(self) -> Path:
         return self.runtime_dir / "at_desk"
 

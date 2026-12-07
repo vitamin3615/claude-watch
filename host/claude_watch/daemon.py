@@ -63,7 +63,15 @@ from claude_watch.e2ee import (
     detect_primary_lan_ip,
 )
 from claude_watch.notify import NtfyNotifier
-from claude_watch.policy import PolicyDecision, Tier, evaluate_tool_call, verify_toctou_invariant
+from claude_watch.policy import (
+    LocalPolicyOverrides,
+    PolicyDecision,
+    Tier,
+    evaluate_tool_call,
+    load_local_policy_overrides,
+    match_local_auto_allow,
+    verify_toctou_invariant,
+)
 from claude_watch.sessions import (
     MAX_BG_WATCH_SESSIONS,
     ManagedPtySession,
@@ -328,6 +336,9 @@ class BridgeDaemon:
         self._auto_spawn_lock = asyncio.Lock()
         self._cancelled_turns: collections.deque[str] = collections.deque(maxlen=32)
         self._pending_notify_acks: dict[str, tuple[frozenset[Any], asyncio.Future[bool]]] = {}
+        self._policy_cache_key: tuple[int, int, int] | None = None
+        self._policy_cache: LocalPolicyOverrides = LocalPolicyOverrides()
+        self._policy_invalid_reason: str = ""
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         t = asyncio.create_task(coro)
@@ -455,6 +466,33 @@ class BridgeDaemon:
             await asyncio.gather(*(self._send_ws_bounded(ws, raw) for ws in clients), return_exceptions=True)
 
     # --- Long-Running Task Busy Tracking & Zero-Content ntfy Ack-or-Fallback (v1.1.0) ---
+
+    def _get_local_policy_overrides(self) -> LocalPolicyOverrides:
+        """Stat-cached loader for optional ~/.claude-watch/policy.json (0o600, fail-closed)."""
+        p = self.config.policy_config_path
+        try:
+            st = os.lstat(p)
+            key = (int(st.st_mtime_ns), int(st.st_size), int(st.st_mode))
+        except FileNotFoundError:
+            self._policy_cache_key = None
+            self._policy_cache = LocalPolicyOverrides()
+            self._policy_invalid_reason = ""
+            return self._policy_cache
+        except OSError:
+            return LocalPolicyOverrides()
+
+        if self._policy_cache_key == key:
+            return self._policy_cache
+
+        overrides, reason = load_local_policy_overrides(p)
+        self._policy_cache_key = key
+        self._policy_cache = overrides
+        if reason not in ("ok", "missing") and reason != self._policy_invalid_reason:
+            self._policy_invalid_reason = reason
+            self.audit.log("local_policy_invalid", {"reason": reason})
+        elif reason in ("ok", "missing"):
+            self._policy_invalid_reason = ""
+        return overrides
 
     def _is_at_desk_for_notifications(self) -> bool:
         """Check at_desk with 12h mtime TTL strictly for notification suppression (approval bypass unchanged)."""
@@ -1411,6 +1449,31 @@ class BridgeDaemon:
                 whisper = f"Reading {os.path.basename(decision.relative_path or 'files')}." if tool_name == "Read" else "Searching code."
                 self._spawn(self._emit_spoken_text(sess.session_id, sess.mode, whisper, is_whisper=True))
             return {"decision": "passthrough", "reason": "tier_0"}
+
+        # Optional local ~/.claude-watch/policy.json safe auto-allow (trusted MCP tools + scoped .md/.txt notes)
+        overrides = self._get_local_policy_overrides()
+        if not overrides.is_empty():
+            auto_ok, auto_reason, auto_rel = match_local_auto_allow(
+                overrides=overrides,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                worktree_root=sess.worktree_root,
+                hook_cwd=Path(cwd_str) if cwd_str else None,
+                max_input_bytes=self.config.max_tool_input_bytes,
+            )
+            if auto_ok:
+                self.audit.log(
+                    "local_policy_auto_allowed",
+                    {
+                        "session_id": sess.session_id,
+                        "request_id": request_id,
+                        "tool_name": tool_name,
+                        "reason": auto_reason,
+                        "relative_path": auto_rel,
+                        "managed_pty": is_managed_pty,
+                    },
+                )
+                return {"decision": "allow", "reason": f"Auto-allowed by local policy ({auto_reason})"}
 
         # If no Watch is connected right now:
         # - Terminal sessions pass straight through to the user's terminal / Remote Control.

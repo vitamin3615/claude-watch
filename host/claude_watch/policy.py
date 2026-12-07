@@ -13,7 +13,10 @@ Hardened against all multi-agent audit findings:
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
+import re
+import shlex
 import stat
 import sys
 from dataclasses import dataclass
@@ -617,3 +620,480 @@ def verify_toctou_invariant(decision: PolicyDecision, worktree_root: Path) -> bo
     if current_inode != decision.target_inode:
         return False
     return True
+
+
+# --- Optional Local Host Policy Overrides (~/.claude-watch/policy.json, 0o600, gitignored) ---
+
+_SAFE_MCP_GLOB_RE = re.compile(r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_*?-]+$")
+_SAFE_AUTO_NOTE_EXTENSIONS = frozenset({".md", ".txt"})
+_VALID_LOCAL_POLICY_MODES = frozenset({"strict", "allow_unless_dangerous"})
+_MAX_POLICY_CONFIG_BYTES = 16_384
+_MAX_AUTO_NOTE_RELPATH_CHARS = 240
+
+# Highly dangerous MCP action keywords (always excluded from auto-allow in allow_unless_dangerous mode)
+_DANGEROUS_MCP_KEYWORDS = frozenset({
+    "delete", "remove", "destroy", "drop", "purge", "wipe", "truncate", "erase",
+    "login", "logout", "auth", "revoke", "grant", "password", "token", "secret", "cred",
+    "send", "email", "mail", "publish", "push", "deploy", "release",
+    "transfer", "pay", "buy", "charge", "billing",
+    "exec", "shell", "bash", "eval", "sudo", "admin", "chmod", "chown", "kill", "reboot", "shutdown",
+})
+
+# Highly dangerous Bash base executables (always excluded from auto-allow)
+_DANGEROUS_BASH_CMDS = frozenset({
+    "rm", "rmdir", "unlink", "shred", "wipefs", "dd", "fdisk", "sfdisk", "parted",
+    "mount", "umount", "losetup", "truncate",
+    "sudo", "su", "doas", "pkexec", "chown", "chgrp", "passwd", "useradd", "usermod", "userdel", "visudo",
+    "shutdown", "reboot", "poweroff", "halt", "init", "telinit",
+    "killall", "pkill", "iptables", "ip6tables", "nft", "ufw", "firewall-cmd",
+    "crontab", "at", "ssh", "scp", "sftp", "ftp", "telnet", "nc", "netcat", "ncat", "socat",
+    "env", "printenv", "eval", "nohup",
+})
+
+_DANGEROUS_BASH_SUBSTR_RE = re.compile(
+    r"(?:^|[/\s\"'=~:;<>(){},`])(?:\.ssh|\.aws|\.gnupg|\.claude(?:-watch(?:-run)?)?|\.env(?:\.[A-Za-z0-9._-]+)?|\.netrc|\.npmrc|\.pypirc|/etc/claude-code|id_rsa|id_ed25519|id_ecdsa)(?=/|$|\s|[\"';&|<>(){},`])"
+    r"|(?:^|[/\s\"'=~:;<>(){},`])(?:[^\s\"';&|<>(){},`/]*\.(?:pem|key|p12|pfx|jks|keystore))(?=$|\s|[\"';&|<>(){},`])"
+    r"|(?:\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b)"
+    r"|(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|pathlib\.Path[^\n]*\.unlink|rimraf|fs\.rmSync|fs\.unlinkSync)"
+    r"|(?:>\s*>\s*|>\s*)(?:/etc/|/usr/|/bin/|/sbin/|/boot/|/dev/|/sys/|/proc/|/var/|~/\.|\$HOME/\.)",
+    re.IGNORECASE,
+)
+
+_PIPE_TO_SHELL_RE = re.compile(
+    r"\|\s*(?:sudo\s+)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node)\b",
+    re.IGNORECASE,
+)
+
+_GIT_FLAGS_WITH_ARG = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+_DANGEROUS_GIT_SUBCMDS = frozenset({"push", "rebase", "filter-branch", "filter-repo", "submodule", "gc", "prune"})
+_DANGEROUS_KUBE_VERBS = frozenset({"delete", "apply", "patch", "replace", "edit", "exec", "drain", "cordon", "scale", "rollout"})
+_DANGEROUS_DOCKER_VERBS = frozenset({"rm", "rmi", "prune", "kill", "stop", "push", "login", "exec"})
+_DANGEROUS_SYSTEMCTL_VERBS = frozenset({"stop", "disable", "mask", "kill", "poweroff", "reboot", "halt", "isolate", "edit", "revert", "reset-failed"})
+
+
+@dataclass(frozen=True)
+class LocalPolicyOverrides:
+    """Hardened user-local auto-allow rules (default mode='strict'; never auto-allows secrets or catastrophic ops)."""
+
+    mode: str = "strict"  # "strict" | "allow_unless_dangerous"
+    auto_allow_mcp_tools: tuple[str, ...] = ()
+    deny_mcp_tools: tuple[str, ...] = ()
+    auto_allow_note_extensions: frozenset[str] = frozenset()
+    auto_allow_worktrees: frozenset[str] = frozenset()
+
+    def is_empty(self) -> bool:
+        return self.mode == "strict" and not self.auto_allow_mcp_tools and not self.auto_allow_note_extensions
+
+
+def _is_dangerous_mcp_tool(tool_name: str, deny_patterns: tuple[str, ...]) -> bool:
+    for pat in deny_patterns:
+        if fnmatch.fnmatchcase(tool_name, pat):
+            return True
+    # Split mcp__<server>__<action> and inspect action tokens cleanly
+    parts = tool_name.split("__", 2)
+    action = parts[2] if len(parts) == 3 else tool_name
+    tokens = [t for t in re.split(r"[^a-z0-9]+", action.lower()) if t]
+    for tok in tokens:
+        if tok in _DANGEROUS_MCP_KEYWORDS:
+            return True
+    return False
+
+
+def _split_bash_segments(cmd: str) -> list[list[str]] | None:
+    """Split a Bash command into command segments across ;, &&, ||, |, &, newlines, and subshells."""
+    # Normalize subshell/grouping/newline boundaries into ';' separators so nested `$(rm -rf /)` is inspected
+    normalized = re.sub(r"\$\(|[()`{}\r\n]", " ; ", cmd)
+    try:
+        lexer = shlex.shlex(normalized, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in ("&&", "||", ";", "|", "&") or all(ch in ";&|" for ch in tok):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def is_dangerous_bash_command(cmd: str) -> tuple[bool, str]:
+    """Return `(True, reason)` if `cmd` matches any highly dangerous pattern; fail-closed on parse errors."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return True, "empty_command"
+    if "\x00" in cmd:
+        return True, "null_byte"
+    if _DANGEROUS_BASH_SUBSTR_RE.search(cmd):
+        return True, "sensitive_or_destructive_pattern"
+    if _PIPE_TO_SHELL_RE.search(cmd):
+        return True, "pipe_to_shell"
+
+    segments = _split_bash_segments(cmd)
+    if segments is None or not segments:
+        return True, "unparseable_shell_syntax"
+
+    for seg in segments:
+        # Skip leading VAR=val env assignments
+        idx = 0
+        while idx < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[idx]):
+            idx += 1
+        if idx >= len(seg):
+            continue
+        args = seg[idx:]
+        exe = os.path.basename(args[0]).lower()
+        rest = args[1:]
+        rest_low = [a.lower() for a in rest]
+
+        if exe in _DANGEROUS_BASH_CMDS or exe.startswith("mkfs"):
+            return True, f"dangerous_cmd:{exe}"
+
+        if exe == "chmod":
+            for a in rest:
+                if a in ("-R", "--recursive") or "777" in a or "+s" in a or "u+s" in a or "g+s" in a:
+                    return True, "dangerous_chmod"
+                if a.startswith("-") and not a.startswith("--") and "R" in a[1:]:
+                    return True, "dangerous_chmod"
+
+        elif exe == "mv":
+            for a in rest:
+                if a in ("/", "/etc", "/usr", "/bin", "/sbin", "/var", "/home") or a.startswith(("/etc/", "/usr/", "/bin/", "/sbin/", "/boot/", "/dev/", "~/.")):
+                    return True, "dangerous_mv_target"
+
+        elif exe in ("curl", "wget"):
+            for a in rest:
+                al = a.lower()
+                if a in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "-T", "--upload-file", "--post-data", "--post-file"):
+                    return True, f"dangerous_http_upload:{exe}"
+                if (len(a) > 2 and a[:2] in ("-d", "-F", "-T")) or re.match(r"^-x(?:post|put|delete|patch)$", al):
+                    return True, f"dangerous_http_upload:{exe}"
+                if al in ("post", "put", "delete", "patch") or al.startswith(("--data=", "--form=", "--upload-file=", "--post-data=", "--post-file=")):
+                    return True, f"dangerous_http_upload:{exe}"
+
+        elif exe == "rsync":
+            if any(":" in a and not a.startswith("-") for a in rest):
+                return True, "dangerous_remote_rsync"
+
+        elif exe == "find":
+            for a in rest_low:
+                if a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or a.startswith("-fprint"):
+                    return True, f"dangerous_find:{a}"
+
+        elif exe == "xargs":
+            # Inspect the subcommand xargs invokes
+            sub_idx = 0
+            while sub_idx < len(rest) and rest[sub_idx].startswith("-"):
+                if rest[sub_idx] in ("-I", "-n", "-P", "-L", "-d", "-E", "-s") and sub_idx + 1 < len(rest):
+                    sub_idx += 2
+                else:
+                    sub_idx += 1
+            if sub_idx < len(rest):
+                sub_exe = os.path.basename(rest[sub_idx]).lower()
+                if sub_exe in _DANGEROUS_BASH_CMDS or sub_exe in ("sh", "bash", "zsh", "chmod"):
+                    return True, f"dangerous_xargs:{sub_exe}"
+
+        elif exe == "git":
+            subcmd = ""
+            skip_next = False
+            sub_args: list[str] = []
+            for tok in rest:
+                if not subcmd:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if tok in _GIT_FLAGS_WITH_ARG:
+                        skip_next = True
+                        continue
+                    if tok.startswith("-"):
+                        continue
+                    subcmd = tok.lower()
+                else:
+                    sub_args.append(tok)
+            if subcmd in _DANGEROUS_GIT_SUBCMDS:
+                return True, f"dangerous_git:{subcmd}"
+            if subcmd == "reset" and any(a in ("--hard", "--merge") for a in sub_args):
+                return True, "dangerous_git:reset_hard"
+            if subcmd == "clean" and any(a in ("-f", "--force") or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]) for a in sub_args):
+                return True, "dangerous_git:clean_force"
+            if subcmd == "branch" and any(a in ("-D", "--delete") for a in sub_args):
+                return True, "dangerous_git:branch_delete"
+            if subcmd == "tag" and any(a in ("-d", "--delete") for a in sub_args):
+                return True, "dangerous_git:tag_delete"
+            if subcmd == "config" and any(a in ("--global", "--system") for a in sub_args):
+                return True, "dangerous_git:config_global"
+            if subcmd == "remote" and any(a in ("set-url", "add", "remove", "rm", "rename") for a in sub_args):
+                return True, "dangerous_git:remote_mutate"
+            if subcmd in ("checkout", "restore") and any(a in (".", "--") for a in sub_args):
+                return True, f"dangerous_git:{subcmd}_discard"
+
+        elif exe == "systemctl":
+            for a in rest_low:
+                if a in _DANGEROUS_SYSTEMCTL_VERBS:
+                    return True, f"dangerous_systemctl:{a}"
+
+        elif exe == "kubectl":
+            for a in rest_low:
+                if a in _DANGEROUS_KUBE_VERBS:
+                    return True, f"dangerous_kubectl:{a}"
+
+        elif exe == "helm":
+            for a in rest_low:
+                if a in ("uninstall", "delete", "upgrade", "rollback", "install"):
+                    return True, f"dangerous_helm:{a}"
+
+        elif exe == "terraform":
+            for a in rest_low:
+                if a in ("destroy", "apply", "force-unlock", "state"):
+                    return True, f"dangerous_terraform:{a}"
+
+        elif exe == "gcloud":
+            for a in rest_low:
+                if a in ("delete", "destroy", "add-iam-policy-binding", "set-iam-policy", "remove-iam-policy-binding", "deploy"):
+                    return True, f"dangerous_gcloud:{a}"
+
+        elif exe == "docker":
+            for a in rest_low:
+                if a in _DANGEROUS_DOCKER_VERBS or a == "--privileged":
+                    return True, f"dangerous_docker:{a}"
+
+        elif exe == "gh":
+            for a in rest_low:
+                if a in ("delete", "secret", "ssh-key", "gpg-key"):
+                    return True, f"dangerous_gh:{a}"
+
+    return False, "ok"
+
+
+def load_local_policy_overrides(path: Path) -> tuple[LocalPolicyOverrides, str]:
+    """Load ~/.claude-watch/policy.json using O_NOFOLLOW + fstat (0o600, owned by current EUID).
+
+    Returns an empty LocalPolicyOverrides on missing or invalid files (strictly fail-closed).
+    """
+    empty = LocalPolicyOverrides()
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return empty, "missing"
+    except OSError:
+        return empty, "stat_error"
+
+    if stat.S_ISLNK(lst.st_mode):
+        return empty, "symlink_rejected"
+    if not stat.S_ISREG(lst.st_mode):
+        return empty, "not_regular_file"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return empty, "open_error"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return empty, "not_regular_file"
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            return empty, "wrong_owner"
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            return empty, "insecure_permissions"
+        if st.st_size > _MAX_POLICY_CONFIG_BYTES:
+            return empty, "oversized_config"
+        raw_bytes = os.read(fd, _MAX_POLICY_CONFIG_BYTES + 1)
+    except OSError:
+        return empty, "read_error"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if len(raw_bytes) > _MAX_POLICY_CONFIG_BYTES:
+        return empty, "oversized_config"
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return empty, "invalid_json"
+    if not isinstance(data, dict):
+        return empty, "invalid_json"
+
+    raw_mode = data.get("mode", "strict")
+    if not isinstance(raw_mode, str) or raw_mode.strip() not in _VALID_LOCAL_POLICY_MODES:
+        return empty, "invalid_mode"
+    mode = raw_mode.strip()
+
+    mcp_patterns: list[str] = []
+    raw_mcp = data.get("auto_allow_mcp_tools", [])
+    if not isinstance(raw_mcp, list):
+        return empty, "invalid_mcp_tools"
+    for item in raw_mcp[:64]:
+        if not isinstance(item, str) or not _SAFE_MCP_GLOB_RE.match(item.strip()):
+            return empty, "invalid_mcp_pattern"
+        mcp_patterns.append(item.strip())
+
+    deny_mcp: list[str] = []
+    raw_deny_mcp = data.get("deny_mcp_tools", [])
+    if not isinstance(raw_deny_mcp, list):
+        return empty, "invalid_deny_mcp_tools"
+    for item in raw_deny_mcp[:64]:
+        if not isinstance(item, str) or not _SAFE_MCP_GLOB_RE.match(item.strip()):
+            return empty, "invalid_deny_mcp_pattern"
+        deny_mcp.append(item.strip())
+
+    note_exts: set[str] = set()
+    raw_exts = data.get("auto_allow_note_extensions", [])
+    if not isinstance(raw_exts, list):
+        return empty, "invalid_note_extensions"
+    for item in raw_exts[:8]:
+        if not isinstance(item, str):
+            return empty, "invalid_note_extension"
+        ext = item.strip().casefold()
+        if ext not in _SAFE_AUTO_NOTE_EXTENSIONS:
+            return empty, "disallowed_note_extension"
+        note_exts.add(ext)
+
+    worktrees: set[str] = set()
+    raw_wts = data.get("auto_allow_worktrees", [])
+    if not isinstance(raw_wts, list):
+        return empty, "invalid_worktrees"
+    for item in raw_wts[:32]:
+        if not isinstance(item, str) or not item.strip():
+            return empty, "invalid_worktree"
+        try:
+            rp = os.path.realpath(os.path.expanduser(item.strip()))
+            if rp not in ("/", os.path.realpath(str(Path.home()))):
+                worktrees.add(rp)
+        except OSError:
+            return empty, "invalid_worktree"
+
+    return (
+        LocalPolicyOverrides(
+            mode=mode,
+            auto_allow_mcp_tools=tuple(mcp_patterns),
+            deny_mcp_tools=tuple(deny_mcp),
+            auto_allow_note_extensions=frozenset(note_exts),
+            auto_allow_worktrees=frozenset(worktrees),
+        ),
+        "ok",
+    )
+
+
+def match_local_auto_allow(
+    *,
+    overrides: LocalPolicyOverrides,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    worktree_root: Path,
+    hook_cwd: Path | None = None,
+    max_input_bytes: int = 65_536,
+) -> tuple[bool, str, str | None]:
+    """Check if a tool call qualifies for local auto-allow.
+
+    - In `strict` mode: only explicit `auto_allow_mcp_tools` and `auto_allow_note_extensions` apply (NEVER Bash).
+    - In `allow_unless_dangerous` mode: routine Bash, MCP tools, and in-worktree edits are allowed while
+      highly dangerous commands, destructive/auth MCP actions, secret paths, dotfiles, symlinks, hardlinks,
+      and out-of-worktree writes remain excluded and require approval.
+    """
+    if overrides.is_empty() or not isinstance(tool_input, dict):
+        return False, "", None
+    if tool_input.get("_oversized") is True:
+        return False, "", None
+
+    # 1. MCP tools (deny_mcp_tools always wins!)
+    if tool_name.startswith("mcp__"):
+        for pat in overrides.deny_mcp_tools:
+            if fnmatch.fnmatchcase(tool_name, pat):
+                return False, "", None
+        for pat in overrides.auto_allow_mcp_tools:
+            if fnmatch.fnmatchcase(tool_name, pat):
+                return True, "local_policy_mcp_tool", None
+        if overrides.mode == "allow_unless_dangerous":
+            if not _is_dangerous_mcp_tool(tool_name, overrides.deny_mcp_tools):
+                return True, "local_policy_mcp_default", None
+        return False, "", None
+
+    # 2. Bash (NEVER allowed in strict mode; in allow_unless_dangerous mode, exclude highly dangerous commands)
+    if tool_name == "Bash":
+        if overrides.mode != "allow_unless_dangerous":
+            return False, "", None
+        wt_real = os.path.realpath(worktree_root)
+        if overrides.auto_allow_worktrees and wt_real not in overrides.auto_allow_worktrees:
+            return False, "", None
+        cmd = tool_input.get("command")
+        if not isinstance(cmd, str):
+            return False, "", None
+        dangerous, _why = is_dangerous_bash_command(cmd)
+        if dangerous:
+            return False, "", None
+        return True, "local_policy_safe_bash", None
+
+    # 3. File edits (Write / Edit / MultiEdit)
+    if tool_name in TIER_1_CANDIDATE_TOOLS:
+        wt_real = os.path.realpath(worktree_root)
+        if overrides.auto_allow_worktrees and wt_real not in overrides.auto_allow_worktrees:
+            return False, "", None
+
+        raw_path = tool_input.get("file_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return False, "", None
+        try:
+            canonical_args_sha256(tool_input, max_bytes=max_input_bytes)
+            resolved, rel_posix, _inode = resolve_confined_path(
+                raw_path,
+                worktree_root,
+                hook_cwd=hook_cwd,
+                allow_missing_leaf=(tool_name == "Write"),
+                reject_symlinks=True,
+                reject_hardlinks=True,
+            )
+        except (CanonicalizationError, ValueError, OSError):
+            return False, "", None
+
+        if len(rel_posix) > _MAX_AUTO_NOTE_RELPATH_CHARS:
+            return False, "", None
+        if _is_secret_path(rel_posix):
+            return False, "", None
+        # Always keep dot-prefixed dirs/files (.git, .claude, .env, .github) and CLAUDE.md/AGENTS.md gated
+        parts = PurePosixPath(rel_posix).parts
+        if any(seg.casefold().startswith(".") for seg in parts):
+            return False, "", None
+        if parts[-1].casefold() in ("claude.md", "claude.local.md", "agents.md"):
+            return False, "", None
+
+        if overrides.mode == "allow_unless_dangerous":
+            _added, removed, _is_ow = _compute_line_deltas(tool_name, tool_input, resolved)
+            if removed < 0:
+                return False, "", None
+            return True, "local_policy_worktree_edit", rel_posix
+
+        # Strict mode: only allow safe Markdown/text note edits passing full Tier 1 path rules
+        if not overrides.auto_allow_note_extensions:
+            return False, "", None
+        if tool_name == "Edit" and bool(tool_input.get("replace_all")):
+            return False, "", None
+        if tool_name == "MultiEdit":
+            edits = tool_input.get("edits")
+            if isinstance(edits, list) and any(isinstance(e, dict) and e.get("replace_all") for e in edits):
+                return False, "", None
+        ok_path, _ = _is_tier1_allowed_path(rel_posix)
+        if not ok_path:
+            return False, "", None
+        ext = PurePosixPath(rel_posix).suffix.casefold()
+        if ext not in overrides.auto_allow_note_extensions:
+            return False, "", None
+        _added, removed, _is_ow = _compute_line_deltas(tool_name, tool_input, resolved)
+        if removed < 0:
+            return False, "", None
+        return True, "local_policy_note_edit", rel_posix
+
+    # 4. Other non-destructive built-in Claude tools (e.g., WebFetch, Skill, Agent, NotebookEdit) in allow_unless_dangerous mode
+    if overrides.mode == "allow_unless_dangerous" and tool_name in ("WebFetch", "Skill", "Agent"):
+        return True, "local_policy_builtin_tool", None
+
+    return False, "", None

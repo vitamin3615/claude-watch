@@ -55,6 +55,7 @@ data class WatchUiState(
     val startingSessionTitle: String = "",
     val sessionIdsByMode: Map<String, String> = emptyMap(),
     val sessionConversations: Map<String, SessionConversation> = emptyMap(),
+    val clearedHostSnapshots: Map<String, Set<Pair<String, String>>> = emptyMap(),
     val lastTranscript: String = "",
     val lastReply: String = "",
     val lastReplyTurnId: String = "",

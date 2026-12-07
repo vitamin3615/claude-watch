@@ -173,6 +173,40 @@ class WatchSocketClient private constructor(private val appContext: Context) {
         sendAuthenticatedOnly(payload)
     }
 
+    /** Manually clear the visible conversation box for the active session and suppress re-hydrating the same snapshot. */
+    fun clearActiveConversation() {
+        tts.bargeInStop()
+        WatchStateStore.update { s ->
+            val sid = s.activeSessionId()
+            val liveObj = s.activeLiveSession()
+            val dismissed = buildSet {
+                if (s.lastTranscript.isNotBlank() || s.lastReply.isNotBlank()) {
+                    add(s.lastTranscript to s.lastReply)
+                }
+                if (liveObj != null && (liveObj.lastTranscript.isNotBlank() || liveObj.lastReply.isNotBlank())) {
+                    add(liveObj.lastTranscript to liveObj.lastReply)
+                }
+            }
+            val updatedCleared = if (sid.isNotBlank() && dismissed.isNotEmpty()) {
+                val prev = s.clearedHostSnapshots[sid].orEmpty()
+                s.clearedHostSnapshots + (sid to (prev + dismissed))
+            } else s.clearedHostSnapshots
+            val updatedConvs = if (sid.isNotBlank()) {
+                s.sessionConversations + (sid to SessionConversation())
+            } else s.sessionConversations
+            s.copy(
+                status = if (s.status == "Speaking") "Idle" else s.status,
+                sessionConversations = updatedConvs,
+                clearedHostSnapshots = updatedCleared,
+                lastTranscript = "",
+                lastReply = "",
+                lastReplyTurnId = "",
+                lastReplyLang = "en-US",
+                liveToolWhisper = "",
+            )
+        }
+    }
+
     fun sendSessionAction(action: String, targetId: String, mode: String) {
         // Immediately stop stale audio and clear/swap the visible conversation box so text from a previous
         // session never leaks across `+ New Chat`, `resume`, or `select` transitions!
@@ -514,11 +548,18 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 s.lastError.contains("session offline", ignoreCase = true) ||
                     s.lastError.contains("session_offline", ignoreCase = true)
                 )
+            val nextCleared = mutableMapOf<String, Set<Pair<String, String>>>()
             val nextConvs = buildMap<String, SessionConversation> {
                 // Keep cached turns only for still-live sessions, hydrating from Host snapshot cleanly.
                 for (item in newLive) {
                     val existing = s.sessionConversations[item.sessionId]
-                    val hostHasText = item.lastTranscript.isNotBlank() || item.lastReply.isNotBlank()
+                    val clearedForSid = s.clearedHostSnapshots[item.sessionId].orEmpty()
+                    val hostPair = item.lastTranscript to item.lastReply
+                    val hostClearedByUser = hostPair in clearedForSid
+                    val hostHasText = (item.lastTranscript.isNotBlank() || item.lastReply.isNotBlank()) && !hostClearedByUser
+                    if (hostClearedByUser) {
+                        nextCleared[item.sessionId] = clearedForSid
+                    }
                     val activelyStreamingThis = item.sessionId == s.activeSessionId &&
                         s.status in setOf("Thinking", "Speaking", "Working") &&
                         existing != null &&
@@ -531,6 +572,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                             replyTurnId = if (existing?.reply == item.lastReply) existing.replyTurnId else "",
                             replyLang = item.lastReplyLang.ifBlank { "en-US" },
                         )
+                        hostClearedByUser -> SessionConversation()
                         existing != null && !resetRev -> existing
                         else -> SessionConversation()
                     }
@@ -557,6 +599,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                 startingSessionTitle = if (activeObj != null) "" else s.startingSessionTitle,
                 sessionIdsByMode = updatedMap,
                 sessionConversations = nextConvs,
+                clearedHostSnapshots = nextCleared,
                 lastTranscript = if (shouldApplyActiveConv) activeConv.transcript else s.lastTranscript,
                 lastReply = if (shouldApplyActiveConv) activeConv.reply else s.lastReply,
                 lastReplyTurnId = if (shouldApplyActiveConv) activeConv.replyTurnId else s.lastReplyTurnId,
@@ -1196,6 +1239,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                         status = if (isForActive) "Thinking" else s.status,
                         sessionIdsByMode = updatedMap,
                         sessionConversations = updatedConvs,
+                        clearedHostSnapshots = if (targetSid.isNotBlank()) s.clearedHostSnapshots - targetSid else s.clearedHostSnapshots,
                         lastTranscript = if (isForActive) transcript else s.lastTranscript,
                         liveToolWhisper = if (isForActive) "" else s.liveToolWhisper,
                         lastError = if (isForActive) "" else s.lastError,
@@ -1260,6 +1304,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                             status = if (!isForActive) s.status else if (s.pendingCard != null) s.status else if (s.muted) "Idle" else "Speaking",
                             sessionIdsByMode = updatedMap,
                             sessionConversations = updatedConvs,
+                            clearedHostSnapshots = if (targetSid.isNotBlank() && text.isNotBlank()) s.clearedHostSnapshots - targetSid else s.clearedHostSnapshots,
                             lastReply = if (isForActive) nextReply else s.lastReply,
                             lastReplyTurnId = if (isForActive) nextTurnId else s.lastReplyTurnId,
                             lastReplyLang = if (isForActive) lang else s.lastReplyLang,
@@ -1374,6 +1419,7 @@ class WatchSocketClient private constructor(private val appContext: Context) {
                         status = if (!isForActive) s.status else if (s.pendingCard != null) s.status else "Speaking",
                         sessionIdsByMode = updatedMap,
                         sessionConversations = updatedConvs,
+                        clearedHostSnapshots = if (targetSid.isNotBlank() && text.isNotBlank()) s.clearedHostSnapshots - targetSid else s.clearedHostSnapshots,
                         lastReply = if (isForActive) text.ifBlank { s.lastReply } else s.lastReply,
                         lastReplyTurnId = if (isForActive) "" else s.lastReplyTurnId,
                         liveToolWhisper = if (isForActive) "" else s.liveToolWhisper,

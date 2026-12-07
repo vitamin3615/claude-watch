@@ -435,6 +435,12 @@ class MainActivity : ComponentActivity() {
                                     overlay = WatchOverlay.NONE
                                     startVoiceTurn(autoVad = WatchStateStore.state.value.conversationMode)
                                 },
+                                onClear = {
+                                    vibrateTick()
+                                    socketClient.clearActiveConversation()
+                                    activeOverlay = WatchOverlay.NONE
+                                    overlay = WatchOverlay.NONE
+                                },
                             )
                         }
                     }
@@ -1288,6 +1294,7 @@ private fun ResponseReaderScreen(
     ui: WatchUiState,
     onReplay: () -> Unit,
     onReply: () -> Unit,
+    onClear: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
     val focusRequester = remember { FocusRequester() }
@@ -1405,7 +1412,25 @@ private fun ResponseReaderScreen(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(CircleShape)
+                    .background(CwColors.CardSubtle)
+                    .border(0.75.dp, CwColors.Hairline, CircleShape)
+                    .clickable(onClick = onClear)
+                    .padding(horizontal = 18.dp),
+            ) {
+                Text(
+                    text = "Clear",
+                    color = CwColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
         }
     }
 }

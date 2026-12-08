@@ -12,8 +12,12 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.PowerManager
 import android.os.SystemClock
+import com.claudewatch.shared.AdaptiveVad
+import com.claudewatch.shared.AdaptiveVadDecision
+import com.claudewatch.shared.AdaptiveVadPhase
 import com.claudewatch.shared.OpusFramer
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -207,9 +211,9 @@ class WatchAudioPipeline private constructor(appContext: Context) {
     fun recordFramedOpus(
         maxDurationMs: Long = 45_000L,
         autoVadStop: Boolean = false,
-        silenceHangoverMs: Long = 1_300L,
+        silenceHangoverMs: Long = 900L,
         noSpeechTimeoutMs: Long = 9_000L,
-        minSpeechMs: Long = 350L,
+        minSpeechMs: Long = 300L,
     ): RecordedAudioResult {
         stopPlayback()
         if (!micActive.compareAndSet(false, true)) {
@@ -234,15 +238,22 @@ class WatchAudioPipeline private constructor(appContext: Context) {
         runCatching { wakeLock.acquire(maxDurationMs + 6_000L) }
 
         var recorder: AudioRecord? = null
+        var noiseSuppressor: NoiseSuppressor? = null
         var encoder: MediaCodec? = null
         val encodedFrames = mutableListOf<ByteArray>()
         var approxBytes = 0
         val startElapsed = SystemClock.elapsedRealtime()
         val deadlineElapsed = startElapsed + maxDurationMs
         var stopReason = RecordingStopReason.MANUAL_STOP
-        var speechConfirmed = false
-        var speechFrames = 0
-        var lastSpeechFrameIdx = -1
+        val vad = if (autoVadStop) {
+            AdaptiveVad(
+                startElapsedMs = startElapsed,
+                frameMs = frameMs,
+                silenceHangoverMs = silenceHangoverMs,
+                noSpeechTimeoutMs = noSpeechTimeoutMs,
+                minSpeechMs = minSpeechMs,
+            )
+        } else null
 
         try {
             recorder = AudioRecord(
@@ -254,6 +265,11 @@ class WatchAudioPipeline private constructor(appContext: Context) {
             )
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 throw IllegalStateException("Watch microphone failed to initialize")
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = runCatching {
+                    NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                }.getOrNull()
             }
 
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, 1).apply {
@@ -267,17 +283,6 @@ class WatchAudioPipeline private constructor(appContext: Context) {
             val pcmChunk = ByteArray(frameBytes)
             val info = MediaCodec.BufferInfo()
             var ptsUs = 0L
-
-            // Calibrated Schmitt-trigger VAD state
-            val calSamples = ArrayList<Double>(12)
-            var calibrated = !autoVadStop
-            var onsetDb = -42.0
-            var continueDb = -47.0
-            var consecutiveOnset = 0
-            var speechActive = false
-            var silenceStartElapsed = 0L
-            var waitingSpeechStartElapsed = startElapsed
-            var frameIndex = 0
             var manualTailFramesRemaining = -1
 
             recorder.startRecording()
@@ -297,11 +302,7 @@ class WatchAudioPipeline private constructor(appContext: Context) {
                     break
                 }
                 if (stopRequested.get()) {
-                    if (autoVadStop) {
-                        stopReason = RecordingStopReason.MANUAL_STOP
-                        break
-                    }
-                    // Manual PTT: capture 140ms (7 frames) tail grace so final syllable is never clipped!
+                    // Capture 140ms (7 frames) tail grace on manual tap-to-send so final syllable is never clipped!
                     if (manualTailFramesRemaining < 0) {
                         manualTailFramesRemaining = 7
                     } else if (manualTailFramesRemaining == 0) {
@@ -345,80 +346,28 @@ class WatchAudioPipeline private constructor(appContext: Context) {
                 }
                 approxBytes += drainEncoder(encoder, info, encodedFrames, waitForEos = false)
 
-                // VAD state machine (only when autoVadStop == true)
-                if (autoVadStop) {
+                // Adaptive VAD state machine (runs in both Live mode & one-shot orb-tap auto-send)
+                if (vad != null && !stopRequested.get()) {
                     val db = rmsToDbfs(rms)
-                    if (!calibrated) {
-                        // Discard first 40ms (frames 0..1) mic activation pop; calibrate on frames 2..12 (40..260ms)
-                        if (frameIndex >= 2) {
-                            calSamples.add(db)
+                    val decision = vad.onFrame(db, nowElapsed, encodedFrames.size)
+                    _vadPhase.value = when (vad.phase) {
+                        AdaptiveVadPhase.CALIBRATING -> VadPhase.CALIBRATING
+                        AdaptiveVadPhase.WAITING_SPEECH -> VadPhase.WAITING_SPEECH
+                        AdaptiveVadPhase.SPEECH_ACTIVE -> VadPhase.SPEECH_ACTIVE
+                        AdaptiveVadPhase.HANGOVER -> VadPhase.HANGOVER
+                    }
+                    when (decision) {
+                        AdaptiveVadDecision.STOP_SILENCE -> {
+                            stopReason = RecordingStopReason.VAD_SILENCE
+                            break
                         }
-                        if (calSamples.size >= 11) {
-                            calSamples.sort()
-                            val p40Idx = ((calSamples.size * 40) / 100).coerceIn(0, calSamples.lastIndex)
-                            val floorDb = calSamples[p40Idx].coerceIn(-68.0, -34.0)
-                            onsetDb = maxOf(floorDb + 10.5, -42.0)
-                            continueDb = maxOf(floorDb + 6.0, -47.0)
-                            calibrated = true
-                            waitingSpeechStartElapsed = nowElapsed
-                            _vadPhase.value = VadPhase.WAITING_SPEECH
+                        AdaptiveVadDecision.STOP_NO_SPEECH_TIMEOUT -> {
+                            stopReason = RecordingStopReason.VAD_NO_SPEECH_TIMEOUT
+                            break
                         }
-                    } else {
-                        if (!speechActive) {
-                            if (db >= onsetDb) {
-                                consecutiveOnset++
-                                if (consecutiveOnset >= 3) {
-                                    speechActive = true
-                                    silenceStartElapsed = 0L
-                                    speechFrames += consecutiveOnset
-                                    lastSpeechFrameIdx = encodedFrames.size
-                                    if (speechFrames * frameMs >= minSpeechMs) {
-                                        speechConfirmed = true
-                                    }
-                                    _vadPhase.value = VadPhase.SPEECH_ACTIVE
-                                }
-                            } else {
-                                consecutiveOnset = 0
-                                if (nowElapsed - waitingSpeechStartElapsed >= noSpeechTimeoutMs) {
-                                    stopReason = RecordingStopReason.VAD_NO_SPEECH_TIMEOUT
-                                    break
-                                }
-                            }
-                        } else {
-                            if (db >= continueDb) {
-                                silenceStartElapsed = 0L
-                                speechFrames++
-                                lastSpeechFrameIdx = encodedFrames.size
-                                if (speechFrames * frameMs >= minSpeechMs) {
-                                    speechConfirmed = true
-                                }
-                                _vadPhase.value = VadPhase.SPEECH_ACTIVE
-                            } else {
-                                if (silenceStartElapsed == 0L) {
-                                    silenceStartElapsed = nowElapsed
-                                    _vadPhase.value = VadPhase.HANGOVER
-                                } else if (nowElapsed - silenceStartElapsed >= silenceHangoverMs) {
-                                    if (speechConfirmed) {
-                                        stopReason = RecordingStopReason.VAD_SILENCE
-                                        break
-                                    } else {
-                                        // Brief cough/tap shorter than minSpeechMs -> reset back to waiting!
-                                        speechActive = false
-                                        consecutiveOnset = 0
-                                        speechFrames = 0
-                                        silenceStartElapsed = 0L
-                                        _vadPhase.value = VadPhase.WAITING_SPEECH
-                                        if (nowElapsed - waitingSpeechStartElapsed >= noSpeechTimeoutMs) {
-                                            stopReason = RecordingStopReason.VAD_NO_SPEECH_TIMEOUT
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        AdaptiveVadDecision.CONTINUE -> Unit
                     }
                 }
-                frameIndex++
             }
 
             if (stopReason != RecordingStopReason.ABORTED && stopReason != RecordingStopReason.VAD_NO_SPEECH_TIMEOUT) {
@@ -453,6 +402,7 @@ class WatchAudioPipeline private constructor(appContext: Context) {
         } finally {
             _micLevel.value = 0f
             _vadPhase.value = VadPhase.IDLE
+            noiseSuppressor?.let { ns -> runCatching { ns.release() } }
             recorder?.let { r ->
                 runCatching { r.stop() }
                 runCatching { r.release() }
@@ -471,6 +421,9 @@ class WatchAudioPipeline private constructor(appContext: Context) {
         }
 
         val totalMs = (SystemClock.elapsedRealtime() - startElapsed).coerceAtLeast(0L)
+        val speechFrames = vad?.speechFrames ?: 0
+        val speechConfirmed = vad?.speechConfirmed ?: true
+        val lastSpeechFrameIdx = vad?.lastSpeechFrameIdx ?: -1
         if (stopReason == RecordingStopReason.ABORTED ||
             stopReason == RecordingStopReason.VAD_NO_SPEECH_TIMEOUT ||
             encodedFrames.isEmpty()

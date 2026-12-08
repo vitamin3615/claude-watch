@@ -257,10 +257,30 @@ class LocalSpeechEngine:
             with self._piper_lock:
                 self._get_piper_locked()
 
-    def _load_cpu_whisper_locked(self, cpu_threads: int):
+    @staticmethod
+    def _init_whisper_model(model: str, *, device: str, compute_type: str, cpu_threads: int):
         from faster_whisper import WhisperModel  # type: ignore
+
+        # Try local HuggingFace cache first (avoids HTTPS revision round-trip on every cold daemon start)
+        try:
+            return WhisperModel(
+                model,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+                local_files_only=True,
+            )
+        except Exception:
+            return WhisperModel(
+                model,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+            )
+
+    def _load_cpu_whisper_locked(self, cpu_threads: int):
         fallback_model = "small" if self.whisper_model_name == "auto" else self.whisper_model_name
-        model = WhisperModel(
+        model = self._init_whisper_model(
             fallback_model,
             device="cpu",
             compute_type="int8",
@@ -272,12 +292,11 @@ class LocalSpeechEngine:
     def _get_whisper_locked(self):
         if self._whisper is None:
             import os
-            from faster_whisper import WhisperModel  # type: ignore
 
             model, device, compute = self._resolve_whisper_settings()
             cpu_threads = min(8, os.cpu_count() or 4)
             try:
-                self._whisper = WhisperModel(
+                self._whisper = self._init_whisper_model(
                     model,
                     device=device,
                     compute_type=compute,

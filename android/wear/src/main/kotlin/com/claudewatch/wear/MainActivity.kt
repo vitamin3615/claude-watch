@@ -558,7 +558,7 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch {
                 delay(200L)
                 if (!WatchStateStore.state.value.isRecording && WatchStateStore.state.value.paired) {
-                    startVoiceTurn(autoVad = WatchStateStore.state.value.conversationMode)
+                    startVoiceTurn(autoVad = true)
                 }
             }
         }
@@ -590,12 +590,13 @@ class MainActivity : ComponentActivity() {
             audioPipeline.stopRecording(abort = false)
             return
         }
-        // Cancel any pending re-arming countdown and start speaking right now (instant <20ms barge-in)
+        // Cancel any pending re-arming countdown and start speaking right now (instant <20ms barge-in).
+        // Both normal orb tap (one-shot) and Live mode auto-send on silence while still allowing tap-to-send-now!
         convArmJob?.cancel()
         convArmJob = null
         armingProgressState = 0f
         WatchStateStore.update { it.copy(convArming = false) }
-        startVoiceTurn(autoVad = cur.conversationMode)
+        startVoiceTurn(autoVad = true)
     }
 
     private fun toggleConversationMode() {
@@ -695,9 +696,9 @@ class MainActivity : ComponentActivity() {
                     armingProgressState = i.toFloat() / steps.toFloat()
                     delay(totalDecayMs / steps)
                 }
-                // Silent haptic cue + 40ms chassis settle so vibration doesn't bleed into AudioRecord calibration!
+                // Silent haptic cue + 70ms chassis settle so vibration doesn't bleed into AudioRecord calibration!
                 vibrateTick()
-                delay(40L)
+                delay(70L)
                 shouldStart = canAutoRelisten(WatchStateStore.state.value)
             } finally {
                 armingProgressState = 0f
@@ -726,9 +727,10 @@ class MainActivity : ComponentActivity() {
         socketClient.sendTtsCancel(cancelledTid)
 
         socketClient.ensureConnected()
-        val fgsMode = if (autoVad) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_MIC
+        val isLive = WatchStateStore.state.value.conversationMode
+        val fgsMode = if (isLive) PttForegroundService.MODE_CONVERSATION else PttForegroundService.MODE_MIC
         val fgsOk = PttForegroundService.startFromVisibleActivity(this, fgsMode)
-        if (!fgsOk && autoVad && !PttForegroundService.isMicTypeActive) {
+        if (!fgsOk && isLive && !PttForegroundService.isMicTypeActive) {
             // Android 15 blocked background mic FGS start; gently pause Live mode until user wakes screen
             pauseConversationMode("fgs_blocked", showNote = false)
             return
@@ -743,6 +745,9 @@ class MainActivity : ComponentActivity() {
                 val result = audioPipeline.recordFramedOpus(
                     maxDurationMs = 45_000L,
                     autoVadStop = autoVad,
+                    silenceHangoverMs = 900L,
+                    noSpeechTimeoutMs = if (isLive) 9_000L else 7_000L,
+                    minSpeechMs = 300L,
                 )
                 when (result.stopReason) {
                     RecordingStopReason.ABORTED -> {
@@ -752,13 +757,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     RecordingStopReason.VAD_NO_SPEECH_TIMEOUT -> {
+                        val wasLive = WatchStateStore.state.value.conversationMode
                         WatchStateStore.update {
                             it.copy(
                                 isRecording = false,
                                 conversationMode = false,
                                 convArming = false,
                                 status = "Idle",
-                                lastError = "Live paused (no speech)",
+                                lastError = if (wasLive) "Live paused (no speech)" else "No speech heard",
                             )
                         }
                         PttForegroundService.stop(this@MainActivity)

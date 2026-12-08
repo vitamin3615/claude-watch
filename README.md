@@ -1,4 +1,4 @@
-# Claude Watch v1.2.0
+# Claude Watch v1.2.1
 
 **Standalone Samsung Galaxy Watch (Wear OS 5/6) voice client + remote host bridge for local `claude` CLI.**
 
@@ -131,8 +131,8 @@ WantedBy=default.target
 
 ### Option A (Recommended — Fastest): Download Prebuilt APK from GitHub Releases
 No JDK, Gradle, or Android SDK required:
-1. Download **`claude-watch-v1.2.0.apk`** (clean, secret-free standalone Wear OS APK) from https://github.com/vitamin3615/claude-watch/releases/latest.
-2. Jump straight to **Part 3** below to install it onto your Galaxy Watch via `adb install -r claude-watch-v1.2.0.apk`.
+1. Download **`claude-watch-v1.2.1.apk`** (clean, secret-free standalone Wear OS APK) from https://github.com/vitamin3615/claude-watch/releases/latest.
+2. Jump straight to **Part 3** below to install it onto your Galaxy Watch via `adb install -r claude-watch-v1.2.1.apk`.
 
 ### Option B: Build Clean APK from Source (No Secrets Embedded)
 ```bash
@@ -186,7 +186,7 @@ No USB cable needed — Samsung Galaxy Watch uses ADB over Wi-Fi.
 Always use **`-r`** when upgrading so your Watch keeps its paired keys, Relay URL, and gate key:
 
 ```bash
-adb install -r claude-watch-v1.2.0.apk   # or wear-debug.apk if built from source
+adb install -r claude-watch-v1.2.1.apk   # or wear-debug.apk if built from source
 ```
 
 *(Tip: Turn **Wireless debugging** back OFF on the Watch when finished installing to save battery.)*
@@ -219,8 +219,8 @@ You only need to do this **once**. From then on, Claude Watch reconnects automat
 
 ### Quick 30-Second Verification Checklist
 1. **PC daemon online:** `systemctl --user is-active claude-watch.service` prints `active`, and `tail -n 5 ~/.claude-watch/audit.jsonl` shows `relay_connected`.
-2. **Watch connected:** Open **Claude Watch** → top session pill shows a green `●` dot (and **Settings `⚙`** shows `v1.2.0 (#14)`).
-3. **First voice turn:** Tap the center orb, say *"Hello, what can you help me with?"*, and tap again to send. *(The very first voice turn downloads the local Whisper speech model automatically — ~15–30 s once — then future turns transcribe in ~1 s.)*
+2. **Watch connected:** Open **Claude Watch** → top session pill shows a green `●` dot (and **Settings `⚙`** shows `v1.2.1 (#15)`).
+3. **First voice turn:** Tap the center orb and say *"Hello, what can you help me with?"* — it auto-sends ~0.9 s after you finish speaking (or tap again to send immediately). *(The very first voice turn downloads the local Whisper speech model automatically — ~15–30 s once — then future turns load straight from local cache and transcribe in <1 s.)*
 4. **Optional `ntfy` test:** If you configure `ntfy` below, `claude-watch-notify --test` buzzes your phone/Watch with `"Task complete — check Watch"`.
 
 ---
@@ -236,12 +236,12 @@ You only need to do this **once**. From then on, Claude Watch reconnects automat
 - **Top Session Pill:** Shows connection status dot (`●` green = connected) + active session (`Chat` or project name) — tap to switch between live PC sessions, start **+ New Chat**, or resume recent history.
   - **Long-Press Session Delete (`v1.2.0`):** Inside the **Sessions** screen, **long-press** any Watch-spawned live session or closed recent session to move it to Trash (`~/.claude-watch/trash/<timestamp>_<uuid>/`, mode `0700`, auto-pruned after 30 days / 512 MiB). Each trashed slot includes a `meta.json` with a ready-to-run `restore_cmd` so you can undo any accidental delete on your PC. Sessions currently open in VS Code or a PC terminal (`· On PC` / `· Fork`) are strictly protected and cannot be deleted from the Watch until closed on PC.
 - **Center Emblem (Orb):**
-  - Tap once to speak (Push-to-Talk); tap again to send immediately.
+  - Tap once to speak — adaptive noise-resilient VAD auto-sends ~0.9 s after you finish speaking (or tap again to send immediately).
   - Tap while Claude is speaking for `<20 ms` instant barge-in.
 - **Response Text Card:** Streams Claude's reply live on the home screen (isolated per session) — tap to open the full **Response Reader** (scroll with rotating bezel or finger, with **Replay**, **Reply**, and **Clear** buttons).
 - **Bottom Dock:**
   - **Live:** Hands-free continuous conversation mode (auto-sends on speech pause, waits for echo decay, silent haptic cue, then re-listens automatically).
-  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (e.g., `v1.2.0 (#14)`).
+  - **Settings (`⚙`):** Check link status / tap to force-reconnect, toggle Watch speaker mute, **Type / Dictate**, **Test Sound**, re-pair PC, and view installed version (e.g., `v1.2.1 (#15)`).
 
 ### Why Watch Voice Speaks Only Part of the Full CLI / Web Reply
 Watch TTS is deliberately **speaker-first and concise** so a smartwatch doesn't read pages of markdown, tables, or code diffs aloud. Four Host-side rules control what gets spoken while the full reply stays in your PC terminal / web session:

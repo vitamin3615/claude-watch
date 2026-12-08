@@ -25,7 +25,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from claude_watch.crypto import CanonicalizationError, canonical_args_sha256
-from claude_watch.hooks import is_safe_claude_runtime_path, strip_safe_claude_bash_refs
+from claude_watch.hooks import (
+    _path_hits_secret,
+    is_safe_claude_runtime_path,
+    strip_safe_claude_bash_refs,
+)
 
 
 class Tier(str, Enum):
@@ -52,7 +56,10 @@ TIER_1_CANDIDATE_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
 ALWAYS_ALLOW_INTERNAL_TOOLS = frozenset({"mcp__watch-channel__reply"})
 
 # Secret files/dirs blocked from BOTH Tier 0 and Tier 1 (casefolded segment matching anywhere in path)
-SECRET_DIR_SEGMENTS = frozenset({".ssh", ".aws", ".gnupg", ".claude", ".claude-watch", ".git"})
+SECRET_DIR_SEGMENTS = frozenset({
+    ".ssh", ".aws", ".gnupg", ".claude", ".claude-watch", ".claude-watch-run",
+    ".git", ".azure", ".kube",
+})
 SECRET_BASENAME_GLOBS = (
     ".env",
     ".env.*",
@@ -68,8 +75,11 @@ SECRET_BASENAME_GLOBS = (
     "*credentials*",
     "*secret*",
     ".netrc",
+    ".git-credentials",
     ".npmrc",
     ".pypirc",
+    ".credentials.json",
+    ".claude.json",
 )
 
 # Forbidden dependency / environment directories anywhere in Tier 1 path (casefolded)
@@ -504,6 +514,28 @@ def evaluate_tool_call(
             raw_path = tool_input.get("path") or "."
             if not isinstance(raw_path, str):
                 return PolicyDecision(Tier.TIER_2, tool_name, "non_string_path", args_hash)
+        # Safe Claude runtime reads (~/.claude/skills/**, plugin skills, memory, tool-results) are Tier 0 in ALL modes!
+        hook_cwd_str = str(hook_cwd) if hook_cwd else str(worktree_root)
+        if is_safe_claude_runtime_path(raw_path, cwd=hook_cwd_str, for_write=False):
+            try:
+                expanded = os.path.expanduser(os.path.expandvars(raw_path))
+                cand = Path(expanded) if os.path.isabs(expanded) else (Path(hook_cwd_str) / expanded)
+                resolved_rt = Path(os.path.realpath(cand))
+                claude_root = Path(os.path.realpath(Path.home() / ".claude"))
+                rel_rt = _normalize_rel_posix(resolved_rt.relative_to(claude_root))
+                return PolicyDecision(
+                    tier=Tier.TIER_0,
+                    tool_name=tool_name,
+                    reason="safe_claude_runtime_read",
+                    canonical_args_sha256=args_hash,
+                    relative_path=f".claude/{rel_rt}",
+                    raw_path=raw_path,
+                    hook_cwd=str(hook_cwd) if hook_cwd else None,
+                    target_realpath=str(resolved_rt),
+                )
+            except (ValueError, OSError):
+                pass
+
         try:
             resolved, rel_posix, inode = resolve_confined_path(
                 raw_path,
@@ -629,7 +661,20 @@ _SAFE_MCP_GLOB_RE = re.compile(r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_*?-]+$")
 _SAFE_AUTO_NOTE_EXTENSIONS = frozenset({".md", ".txt"})
 _VALID_LOCAL_POLICY_MODES = frozenset({"strict", "allow_unless_dangerous"})
 _MAX_POLICY_CONFIG_BYTES = 16_384
-_MAX_AUTO_NOTE_RELPATH_CHARS = 240
+_MAX_AUTO_NOTE_RELPATH_CHARS = 320
+_LOCAL_AUTO_EDIT_EXCLUDED_BASENAMES = frozenset({
+    "claude.md",
+    "claude.local.md",
+    "agents.md",
+    ".mcp.json",
+    "package.json",
+    "pyproject.toml",
+    "makefile",
+    "gnumakefile",
+    "cargo.toml",
+    "build.rs",
+    "conftest.py",
+})
 
 # Highly dangerous MCP action keywords (always excluded from auto-allow in allow_unless_dangerous mode)
 _DANGEROUS_MCP_KEYWORDS = frozenset({
@@ -652,8 +697,9 @@ _DANGEROUS_BASH_CMDS = frozenset({
 })
 
 _DANGEROUS_BASH_SUBSTR_RE = re.compile(
-    r"(?:^|[/\s\"'=~:;<>(){},`])(?:\.ssh|\.aws|\.gnupg|\.claude(?:-watch(?:-run)?)?|\.env(?:\.[A-Za-z0-9._-]+)?|\.netrc|\.npmrc|\.pypirc|/etc/claude-code|id_rsa|id_ed25519|id_ecdsa)(?=/|$|\s|[\"';&|<>(){},`])"
+    r"(?:^|[/\s\"'=~:;<>(){},`])(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.claude(?:-watch(?:-run)?)?|\.claude\.json|\.credentials\.json|\.env(?:\.[A-Za-z0-9._-]+)?|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.config/(?:gh|gcloud)|\.docker/config\.json|/etc/claude-code|id_rsa|id_ed25519|id_ecdsa)(?=/|$|\s|[\"';&|<>(){},`])"
     r"|(?:^|[/\s\"'=~:;<>(){},`])(?:[^\s\"';&|<>(){},`/]*\.(?:pem|key|p12|pfx|jks|keystore))(?=$|\s|[\"';&|<>(){},`])"
+    r"|(?:/mnt/[a-z]/users/[^/\s\"'`;&|<>()]+/appdata(?:/|$|\s|[\"';&|<>(){},`]))"
     r"|(?:\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b)"
     r"|(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|pathlib\.Path[^\n]*\.unlink|rimraf|fs\.rmSync|fs\.unlinkSync)"
     r"|(?:>\s*>\s*|>\s*)(?:/etc/|/usr/|/bin/|/sbin/|/boot/|/dev/(?!null\b)|/sys/|/proc/|/var/|~/\.|\$HOME/\.)",
@@ -681,9 +727,15 @@ class LocalPolicyOverrides:
     deny_mcp_tools: tuple[str, ...] = ()
     auto_allow_note_extensions: frozenset[str] = frozenset()
     auto_allow_worktrees: frozenset[str] = frozenset()
+    auto_allow_write_roots: tuple[str, ...] = ()
 
     def is_empty(self) -> bool:
-        return self.mode == "strict" and not self.auto_allow_mcp_tools and not self.auto_allow_note_extensions
+        return (
+            self.mode == "strict"
+            and not self.auto_allow_mcp_tools
+            and not self.auto_allow_note_extensions
+            and not self.auto_allow_write_roots
+        )
 
 
 def _is_dangerous_mcp_tool(tool_name: str, deny_patterns: tuple[str, ...]) -> bool:
@@ -725,7 +777,7 @@ def _split_bash_segments(cmd: str) -> list[list[str]] | None:
     return segments
 
 
-def is_dangerous_bash_command(cmd: str) -> tuple[bool, str]:
+def is_dangerous_bash_command(cmd: str, *, _depth: int = 0) -> tuple[bool, str]:
     """Return `(True, reason)` if `cmd` matches any highly dangerous pattern; fail-closed on parse errors."""
     if not isinstance(cmd, str) or not cmd.strip():
         return True, "empty_command"
@@ -748,9 +800,19 @@ def is_dangerous_bash_command(cmd: str) -> tuple[bool, str]:
         if idx >= len(seg):
             continue
         args = seg[idx:]
-        exe = os.path.basename(args[0]).lower()
+        exe = os.path.basename(args[0]).lstrip("\\").lower()
         rest = args[1:]
         rest_low = [a.lower() for a in rest]
+
+        if exe in ("sh", "bash", "zsh", "dash", "ksh"):
+            for i, a in enumerate(rest):
+                if a in ("-c", "-lc", "-ec") or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                    if _depth >= 1 or i + 1 >= len(rest):
+                        return True, f"dangerous_nested_shell:{exe}"
+                    sub_bad, sub_why = is_dangerous_bash_command(rest[i + 1], _depth=_depth + 1)
+                    if sub_bad:
+                        return True, f"dangerous_nested_shell:{sub_why}"
+                    break
 
         if exe in _DANGEROUS_BASH_CMDS or exe.startswith("mkfs"):
             return True, f"dangerous_cmd:{exe}"
@@ -978,6 +1040,23 @@ def load_local_policy_overrides(path: Path) -> tuple[LocalPolicyOverrides, str]:
         except OSError:
             return empty, "invalid_worktree"
 
+    write_roots: list[str] = []
+    raw_wroots = data.get("auto_allow_write_roots", [])
+    if not isinstance(raw_wroots, list):
+        return empty, "invalid_write_roots"
+    home_real = os.path.realpath(str(Path.home()))
+    for item in raw_wroots[:16]:
+        if not isinstance(item, str) or not item.strip():
+            return empty, "invalid_write_root"
+        try:
+            rp = os.path.realpath(os.path.expanduser(item.strip()))
+            if rp in ("/", home_real) or _path_hits_secret(rp):
+                return empty, "disallowed_write_root"
+            if rp not in write_roots:
+                write_roots.append(rp)
+        except OSError:
+            return empty, "invalid_write_root"
+
     return (
         LocalPolicyOverrides(
             mode=mode,
@@ -985,6 +1064,7 @@ def load_local_policy_overrides(path: Path) -> tuple[LocalPolicyOverrides, str]:
             deny_mcp_tools=tuple(deny_mcp),
             auto_allow_note_extensions=frozenset(note_exts),
             auto_allow_worktrees=frozenset(worktrees),
+            auto_allow_write_roots=tuple(write_roots),
         ),
         "ok",
     )
@@ -1039,6 +1119,48 @@ def match_local_auto_allow(
             return False, "", None
         return True, "local_policy_safe_bash", None
 
+    # 2b. Non-secret out-of-worktree reads (Read / Glob / Grep / LS) in allow_unless_dangerous mode
+    if tool_name in TIER_0_TOOLS:
+        if overrides.mode != "allow_unless_dangerous":
+            return False, "", None
+        if tool_name == "Grep":
+            val = tool_input.get("glob")
+            if isinstance(val, str) and _is_secret_query_token(val):
+                return False, "", None
+        elif tool_name == "Glob":
+            for key in ("glob", "pattern"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and _is_secret_query_token(val):
+                    return False, "", None
+        if tool_name == "Read":
+            if "path" in tool_input and tool_input.get("path") not in (None, "", tool_input.get("file_path")):
+                return False, "", None
+            raw_path = tool_input.get("file_path")
+            if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+                return False, "", None
+        else:
+            if "file_path" in tool_input and tool_input.get("file_path") not in (None, "", tool_input.get("path")):
+                return False, "", None
+            raw_path = tool_input.get("path") or "."
+            if not isinstance(raw_path, str) or "\x00" in raw_path:
+                return False, "", None
+        base_cwd = str(hook_cwd) if hook_cwd else str(worktree_root)
+        try:
+            expanded = os.path.expanduser(os.path.expandvars(raw_path))
+            cand = Path(expanded) if os.path.isabs(expanded) else (Path(base_cwd) / expanded)
+            resolved_read = Path(os.path.realpath(cand))
+        except OSError:
+            return False, "", None
+        home_real = Path(os.path.realpath(str(Path.home())))
+        # Refuse root/home directory recursive scans via Glob/Grep/LS
+        if tool_name != "Read" and resolved_read in (Path("/"), home_real):
+            return False, "", None
+        if _path_hits_secret(raw_path, cwd=base_cwd) or _path_hits_secret(str(resolved_read)):
+            return False, "", None
+        if _is_secret_path(str(resolved_read)):
+            return False, "", None
+        return True, "local_policy_safe_read", resolved_read.name or str(resolved_read)
+
     # 3. File edits (Write / Edit / MultiEdit)
     if tool_name in TIER_1_CANDIDATE_TOOLS:
         wt_real = os.path.realpath(worktree_root)
@@ -1072,6 +1194,9 @@ def match_local_auto_allow(
             except (CanonicalizationError, ValueError, OSError):
                 return False, "", None
 
+        matched_write_root = False
+        resolved: Path | None = None
+        rel_posix = ""
         try:
             canonical_args_sha256(tool_input, max_bytes=max_input_bytes)
             resolved, rel_posix, _inode = resolve_confined_path(
@@ -1083,24 +1208,48 @@ def match_local_auto_allow(
                 reject_hardlinks=True,
             )
         except (CanonicalizationError, ValueError, OSError):
+            resolved = None
+
+        if resolved is None and overrides.auto_allow_write_roots:
+            for wroot in overrides.auto_allow_write_roots:
+                wroot_p = Path(wroot)
+                if not wroot_p.is_dir():
+                    continue
+                try:
+                    canonical_args_sha256(tool_input, max_bytes=max_input_bytes)
+                    resolved, rel_posix, _inode = resolve_confined_path(
+                        raw_path,
+                        wroot_p,
+                        hook_cwd=None,
+                        allow_missing_leaf=(tool_name == "Write"),
+                        reject_symlinks=True,
+                        reject_hardlinks=True,
+                    )
+                    matched_write_root = True
+                    break
+                except (CanonicalizationError, ValueError, OSError):
+                    resolved = None
+
+        if resolved is None:
             return False, "", None
 
         if len(rel_posix) > _MAX_AUTO_NOTE_RELPATH_CHARS:
             return False, "", None
-        if _is_secret_path(rel_posix):
+        if _is_secret_path(rel_posix) or _path_hits_secret(str(resolved)):
             return False, "", None
-        # Always keep dot-prefixed dirs/files (.git, .claude, .env, .github) and CLAUDE.md/AGENTS.md gated
+        # Always keep dot-prefixed dirs/files (.git, .claude, .env, .github) and build/config/agent files gated
         parts = PurePosixPath(rel_posix).parts
         if any(seg.casefold().startswith(".") for seg in parts):
             return False, "", None
-        if parts[-1].casefold() in ("claude.md", "claude.local.md", "agents.md"):
+        if parts[-1].casefold() in _LOCAL_AUTO_EDIT_EXCLUDED_BASENAMES:
             return False, "", None
 
         if overrides.mode == "allow_unless_dangerous":
             _added, removed, _is_ow = _compute_line_deltas(tool_name, tool_input, resolved)
             if removed < 0:
                 return False, "", None
-            return True, "local_policy_worktree_edit", rel_posix
+            reason_tag = "local_policy_write_root_edit" if matched_write_root else "local_policy_worktree_edit"
+            return True, reason_tag, rel_posix
 
         # Strict mode: only allow safe Markdown/text note edits passing full Tier 1 path rules
         if not overrides.auto_allow_note_extensions:
@@ -1120,7 +1269,8 @@ def match_local_auto_allow(
         _added, removed, _is_ow = _compute_line_deltas(tool_name, tool_input, resolved)
         if removed < 0:
             return False, "", None
-        return True, "local_policy_note_edit", rel_posix
+        reason_tag = "local_policy_write_root_note" if matched_write_root else "local_policy_note_edit"
+        return True, reason_tag, rel_posix
 
     # 4. Other non-destructive built-in Claude tools (e.g., WebFetch, Skill, Agent, NotebookEdit) in allow_unless_dangerous mode
     if overrides.mode == "allow_unless_dangerous" and tool_name in ("WebFetch", "Skill", "Agent"):

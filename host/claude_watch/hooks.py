@@ -22,20 +22,24 @@ import time
 from pathlib import Path
 from typing import Any
 
-SENSITIVE_DIR_SEGMENTS = frozenset({".ssh", ".aws", ".gnupg", ".claude", ".claude-watch", ".claude-watch-run", ".git"})
+SENSITIVE_DIR_SEGMENTS = frozenset({
+    ".ssh", ".aws", ".gnupg", ".claude", ".claude-watch", ".claude-watch-run",
+    ".git", ".azure", ".kube",
+})
 SENSITIVE_BASH_RE = re.compile(
-    r"(?:^|[/\s\"'=~:;<>(){},`])(?:\.ssh|\.aws|\.gnupg|\.claude(?:-watch(?:-run)?)?|\.env(?:\.[A-Za-z0-9._-]+)?|\.netrc|\.npmrc|\.pypirc)(?=/|$|\s|[\"';&|<>(){},`])"
+    r"(?:^|[/\s\"'=~:;<>(){},`])(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.claude(?:-watch(?:-run)?)?|\.claude\.json|\.credentials\.json|\.env(?:\.[A-Za-z0-9._-]+)?|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.config/(?:gh|gcloud)|\.docker/config\.json)(?=/|$|\s|[\"';&|<>(){},`])"
     r"|(?:^|[/\s\"'=~:;<>(){},`])(?:[^\s\"';&|<>(){},`/]*\.(?:pem|key|p12|pfx|jks|keystore))(?=$|\s|[\"';&|<>(){},`])"
-    r"|(?:/etc/claude-code|id_rsa|id_ed25519|id_ecdsa)",
+    r"|(?:/etc/claude-code|/mnt/[a-z]/users/[^/\s\"'`;&|<>()]+/appdata(?:/|$|\s|[\"';&|<>(){},`])|id_rsa|id_ed25519|id_ecdsa)",
     re.IGNORECASE,
 )
 # Safe runtime ~/.claude/ subpaths & explicit find/grep exclusion patterns stripped before SENSITIVE_BASH_RE
 _SAFE_CLAUDE_BASH_SUBPATH_RE = re.compile(
-    r"(?:/home/[^/\s\"'`;&|<>()]+|~|\$HOME)/\.claude/(?:skills(?:/[^\s\"'`;&|<>()]*)?|projects/(?:[^/\s\"'`;&|<>()]+/){1,2}(?:memory|tool-results)(?:/[^\s\"'`;&|<>()]*)?)",
+    r"(?:/home/[^/\s\"'`;&|<>()]+|~|\$HOME)/\.claude/(?:skills(?:/[^\s\"'`;&|<>()]*)?|plugins/[^\s\"'`;&|<>()]*/skills(?:/[^\s\"'`;&|<>()]*)?|projects/(?:[^/\s\"'`;&|<>()]+/){1,2}(?:memory|tool-results)(?:/[^\s\"'`;&|<>()]*)?)",
 )
 _SAFE_CLAUDE_EXCLUDE_FLAG_RE = re.compile(
     r"(?:-(?:not|!)\s+-(?:i?name|i?path)\s+['\"]?(?:\*/)?\.claude(?:/\*|\*)?['\"]?|\\\.claude)",
 )
+_WIN_APPDATA_RE = re.compile(r"^/mnt/[a-z]/users/[^/]+/appdata(?:/|$)", re.IGNORECASE)
 
 
 def strip_safe_claude_bash_refs(cmd: str) -> str:
@@ -89,6 +93,8 @@ def is_safe_claude_runtime_path(raw_val: str, *, cwd: str = "", for_write: bool 
         )
     if parts[0] == "skills":
         return True
+    if parts[0] == "plugins" and "skills" in parts[1:]:
+        return True
     if len(parts) >= 3 and parts[0] == "projects" and parts[2] in ("memory", "tool-results"):
         return True
     if len(parts) >= 4 and parts[0] == "projects" and parts[3] == "tool-results":
@@ -99,7 +105,8 @@ def is_safe_claude_runtime_path(raw_val: str, *, cwd: str = "", for_write: bool 
 SECRET_BASENAME_GLOBS = (
     ".env", ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
     "*id_rsa*", "*id_ed25519*", "*id_ecdsa*",
-    ".netrc", ".npmrc", ".pypirc",
+    ".netrc", ".git-credentials", ".npmrc", ".pypirc",
+    ".credentials.json", ".claude.json",
 )
 # Tools that may safely fail-open if daemon is momentarily unavailable on a hidden managed PTY
 _MANAGED_PTY_FAILOPEN_TOOLS = frozenset({"mcp__watch-channel__reply", "WebSearch", "ToolSearch"})
@@ -268,17 +275,29 @@ def _path_hits_secret(raw_val: str, cwd: str = "") -> bool:
 
     cw_home_real = ""
     cw_run_real = ""
+    home_real = ""
     try:
         cw_home_real = os.path.realpath(str(_home_dir())).replace("\\", "/")
         cw_run_real = os.path.realpath(str(_run_dir())).replace("\\", "/")
+        home_real = os.path.realpath(str(Path.home())).replace("\\", "/")
     except OSError:
         pass
+
+    sensitive_user_dirs = [
+        f"{home_real}/.config/gh",
+        f"{home_real}/.config/gcloud",
+        f"{home_real}/.docker/config.json",
+    ] if home_real else []
 
     for p in candidates:
         low = p.casefold()
         if "/etc/claude-code" in low:
             return True
+        if _WIN_APPDATA_RE.match(p):
+            return True
         if _is_under_dir(p, cw_home_real) or _is_under_dir(p, cw_run_real):
+            return True
+        if any(_is_under_dir(p, sdir) for sdir in sensitive_user_dirs):
             return True
         parts = [seg.casefold() for seg in Path(p).parts]
         if any(seg in SENSITIVE_DIR_SEGMENTS for seg in parts):
@@ -297,9 +316,11 @@ def handle_permission_request(sock_path: Path, payload: dict[str, Any]) -> int:
         {
             "kind": "hook_permission_request",
             "session_id": _opt_str(payload, "session_id"),
+            "tool_use_id": _opt_str(payload, "tool_use_id"),
             "tool_name": _opt_str(payload, "tool_name"),
             "tool_input": _opt_dict(payload, "tool_input"),
             "cwd": _opt_str(payload, "cwd"),
+            "is_managed_pty": os.environ.get("CLAUDE_WATCH_MANAGED_PTY") == "1",
         },
     )
     return 0
@@ -396,11 +417,15 @@ def handle_pre_tool_use(payload: dict[str, Any], sock_path: Path | None = None) 
         for_write = tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit")
         for key in keys:
             val = tool_input.get(key)
-            if isinstance(val, str) and val and _path_hits_secret(val, cwd=cwd):
-                if is_safe_claude_runtime_path(val, cwd=cwd, for_write=for_write):
-                    continue
-                sys.stderr.write(f"Blocked by Claude Watch PreToolUse policy: sensitive path/pattern ({key})\n")
-                return 2
+            if isinstance(val, str) and val:
+                if for_write and os.path.basename(val.replace("\\", "/")).casefold() == ".mcp.json":
+                    sys.stderr.write(f"Blocked by Claude Watch PreToolUse policy: sensitive path/pattern ({key})\n")
+                    return 2
+                if _path_hits_secret(val, cwd=cwd):
+                    if is_safe_claude_runtime_path(val, cwd=cwd, for_write=for_write):
+                        continue
+                    sys.stderr.write(f"Blocked by Claude Watch PreToolUse policy: sensitive path/pattern ({key})\n")
+                    return 2
 
     # Converged v2: optional PreToolUse long-poll for exact tool_use_id + untruncated tool_input!
     if os.environ.get("CLAUDE_WATCH_PRETOOL_LONGPOLL", "0") == "1" and sock_path is not None:
@@ -426,6 +451,9 @@ def handle_pre_tool_use(payload: dict[str, Any], sock_path: Path | None = None) 
             reason = _opt_str(resp, "reason")
             if decision in ("allow", "deny", "ask"):
                 _emit_pretool_decision(decision, reason)
+            elif is_managed_pty and tool_name not in _MANAGED_PTY_FAILOPEN_TOOLS:
+                # Managed PTY must NEVER fall through silently with empty stdout!
+                _emit_pretool_decision("deny", f"Watch policy returned unexpected decision ({decision or 'empty'}).")
         elif is_managed_pty and tool_name not in _MANAGED_PTY_FAILOPEN_TOOLS:
             # Hidden managed PTY has no terminal to answer a prompt; fail closed instead of wedging!
             _emit_pretool_decision("deny", "Watch bridge unavailable for hidden managed session.")

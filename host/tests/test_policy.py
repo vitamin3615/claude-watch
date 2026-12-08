@@ -568,3 +568,278 @@ def test_safe_dev_null_readonly_mount_and_claude_runtime_subpaths(tmp_path: Path
             mem_dir.parent.rmdir()
         except OSError:
             pass
+
+
+def test_managed_pty_settings_drops_ask_keeps_hard_deny_and_wraps_fail_closed(tmp_path: Path) -> None:
+    import json
+    from claude_watch.sessions import _write_bg_configs, build_watch_code_permissions
+
+    cw_home = tmp_path / "cw-home"
+    cw_run = tmp_path / "cw-run"
+
+    # Interactive terminal (`cw`): retains `ask` backstop for `at_desk` bypass
+    term_perms = build_watch_code_permissions(cw_home, cw_run, include_ask=True)
+    assert "Bash(*)" in term_perms["ask"]
+
+    # Managed PTY: NO `ask` key, NO Bash in `allow`, strong `deny` floor with `//` out-of-cwd twins
+    pty_perms = build_watch_code_permissions(cw_home, cw_run, include_ask=False)
+    assert "ask" not in pty_perms
+    assert not any(r.startswith("Bash") for r in pty_perms["allow"])
+    deny = set(pty_perms["deny"])
+    assert "Read(**/.env)" in deny and "Read(//**/.env)" in deny
+    assert "Write(**/.mcp.json)" in deny and "Write(//**/.mcp.json)" in deny
+    assert "Read(~/.claude/.credentials.json)" in deny
+    assert "Read(~/.claude.json)" in deny
+    assert "Read(~/.config/gh/**)" in deny
+    assert "Write(~/.claude/settings*.json)" in deny
+    # Broad **/.claude/** must NOT be present so Claude auto-memory writes reach PreToolUse!
+    assert "Write(**/.claude/**)" not in deny
+    assert "Edit(**/.claude/**)" not in deny
+
+    cfg_dir = tmp_path / "bg_cfg"
+    _mcp, settings_path = _write_bg_configs(
+        cfg_dir=cfg_dir,
+        mode="code",
+        target_cwd=str(tmp_path),
+        cw_home=cw_home,
+        cw_run=cw_run,
+        python_bin="/usr/bin/python3",
+        md_helper="",
+        watch_session_id="cw-test",
+        display_title="Test",
+        claude_session_id="11111111-2222-4333-8444-555555555555",
+    )
+    cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert "ask" not in cfg["permissions"]
+    pre_cmd = cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    stop_cmd = cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert "exit 2" in pre_cmd
+    assert "exit 2" not in stop_cmd
+    assert "PermissionRequest" in cfg["hooks"]
+
+
+def test_claude_runtime_reads_tier0_in_strict_and_out_of_tree_policy(tmp_path: Path) -> None:
+    import json
+    from claude_watch.hooks import handle_pre_tool_use
+    from claude_watch.policy import (
+        is_dangerous_bash_command,
+        load_local_policy_overrides,
+        match_local_auto_allow,
+    )
+
+    wt = tmp_path / "DailyUse"
+    wt.mkdir()
+    notes_root = tmp_path / "lab_notes"
+    notes_root.mkdir()
+    outside_read = tmp_path / "outside_data"
+    outside_read.mkdir()
+    (outside_read / "report.md").write_text("# Report\n", encoding="utf-8")
+    (outside_read / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+
+    # 1. Safe ~/.claude/skills/** read is Tier 0 even in STRICT mode (no policy.json)!
+    home = Path.home()
+    skill_dir = home / ".claude" / "skills" / "_cw_pytest_skill_tmp"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    skill_doc = skill_dir / "ref.md"
+    skill_doc.write_text("# Skill ref\n", encoding="utf-8")
+    sym_escape = skill_dir / "escape.txt"
+    try:
+        dec_skill = evaluate_tool_call(tool_name="Read", tool_input={"file_path": str(skill_doc)}, worktree_root=wt)
+        assert dec_skill.tier == Tier.TIER_0 and dec_skill.reason == "safe_claude_runtime_read"
+
+        # Symlink escaping ~/.claude/skills/ to a secret file MUST be blocked!
+        secret_outside = tmp_path / ".env"
+        secret_outside.write_text("TOP_SECRET=1\n", encoding="utf-8")
+        os.symlink(secret_outside, sym_escape)
+        dec_sym = evaluate_tool_call(tool_name="Read", tool_input={"file_path": str(sym_escape)}, worktree_root=wt)
+        assert dec_sym.tier == Tier.TIER_2
+
+        # Sensitive ~/.claude files stay Tier 2 and exit-2 blocked!
+        for bad_claude in (
+            f"{home}/.claude/.credentials.json",
+            f"{home}/.claude/settings.json",
+            f"{home}/.claude.json",
+            f"{home}/.claude/projects/-demo/11111111-2222-4333-8444-555555555555.jsonl",
+        ):
+            dec_bad = evaluate_tool_call(tool_name="Read", tool_input={"file_path": bad_claude}, worktree_root=wt)
+            assert dec_bad.tier == Tier.TIER_2, f"Must not be Tier 0: {bad_claude}"
+            assert handle_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": bad_claude}}) == 2
+    finally:
+        for p in (sym_escape, skill_doc):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        try:
+            skill_dir.rmdir()
+        except OSError:
+            pass
+
+    # 2. Strict mode (policy.json absent) -> out-of-tree Read & Bash remain Tier 2
+    assert evaluate_tool_call(tool_name="Read", tool_input={"file_path": str(outside_read / "report.md")}, worktree_root=wt).tier == Tier.TIER_2
+    assert evaluate_tool_call(tool_name="Bash", tool_input={"command": "ls"}, worktree_root=wt).tier == Tier.TIER_2
+
+    # 3. allow_unless_dangerous + auto_allow_write_roots
+    pol = tmp_path / "policy.json"
+    pol.write_text(
+        json.dumps({
+            "mode": "allow_unless_dangerous",
+            "auto_allow_write_roots": [str(notes_root)],
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(pol, 0o600)
+    ov, reason = load_local_policy_overrides(pol)
+    assert reason == "ok" and str(notes_root.resolve()) in ov.auto_allow_write_roots
+
+    # Out-of-tree non-secret Read allowed; secret Read & Home Glob blocked!
+    ok_r, why_r, _ = match_local_auto_allow(
+        overrides=ov, tool_name="Read", tool_input={"file_path": str(outside_read / "report.md")}, worktree_root=wt
+    )
+    assert ok_r and why_r == "local_policy_safe_read"
+    for bad_read in (
+        str(outside_read / ".env"),
+        f"{home}/.config/gh/hosts.yml",
+        "/mnt/c/Users/alice/AppData/Roaming/secret.json",
+    ):
+        ok_br, _, _ = match_local_auto_allow(overrides=ov, tool_name="Read", tool_input={"file_path": bad_read}, worktree_root=wt)
+        assert not ok_br, f"Secret read must be rejected: {bad_read}"
+    ok_home_glob, _, _ = match_local_auto_allow(
+        overrides=ov, tool_name="Glob", tool_input={"path": str(home), "pattern": "**/*"}, worktree_root=wt
+    )
+    assert not ok_home_glob
+
+    # Write inside auto_allow_write_roots: normal note allowed; dotfile, build file, symlink, escape blocked!
+    ok_wr, why_wr, _ = match_local_auto_allow(
+        overrides=ov,
+        tool_name="Write",
+        tool_input={"file_path": str(notes_root / "Lab notes, 2026-12-07.md"), "content": "# Notes\n"},
+        worktree_root=wt,
+    )
+    assert ok_wr and why_wr == "local_policy_write_root_edit"
+
+    sym_note = notes_root / "link.md"
+    os.symlink(outside_read / "report.md", sym_note)
+    for bad_write in (
+        notes_root / ".env",
+        notes_root / ".hidden" / "note.md",
+        notes_root / "package.json",
+        notes_root / "Makefile",
+        notes_root / "CLAUDE.md",
+        notes_root / ".mcp.json",
+        sym_note,
+        outside_read / "escape.md",
+        wt / "package.json",
+        wt / "pyproject.toml",
+    ):
+        ok_bw, _, _ = match_local_auto_allow(
+            overrides=ov, tool_name="Write", tool_input={"file_path": str(bad_write), "content": "x\n"}, worktree_root=wt
+        )
+        assert not ok_bw, f"Write MUST be excluded: {bad_write}"
+
+    # Disallowed write roots (/, $HOME, ~/.ssh) fail closed on load
+    for bad_root in ("/", str(home), f"{home}/.ssh"):
+        bad_pol = tmp_path / "bad_pol.json"
+        bad_pol.write_text(json.dumps({"mode": "allow_unless_dangerous", "auto_allow_write_roots": [bad_root]}), encoding="utf-8")
+        os.chmod(bad_pol, 0o600)
+        bad_ov, bad_why = load_local_policy_overrides(bad_pol)
+        assert bad_ov.is_empty() and bad_why == "disallowed_write_root"
+
+    # Bash bypass forms caught
+    for bad_cmd in (r"\rm -rf /tmp/x", 'bash -c "rm -rf /tmp/x"', "cat ~/.config/gh/hosts.yml", "cat ~/.claude.json"):
+        assert is_dangerous_bash_command(bad_cmd)[0], f"Must catch dangerous bash: {bad_cmd}"
+
+
+def test_managed_pty_hook_fail_closed_and_daemon_tier0_allow_and_tripwire(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import json
+    from claude_watch import hooks as hooks_mod
+    from claude_watch.config import HostConfig
+    from claude_watch.daemon import BridgeDaemon, RegisteredSession
+    from claude_watch.notify import NtfyNotifier, SendResult
+
+    # 1. hooks.handle_pre_tool_use on managed PTY converts unexpected "passthrough" to explicit "deny"!
+    emitted: list[tuple[str, str]] = []
+    monkeypatch.setenv("CLAUDE_WATCH_PRETOOL_LONGPOLL", "1")
+    monkeypatch.setenv("CLAUDE_WATCH_MANAGED_PTY", "1")
+    monkeypatch.setattr(hooks_mod, "_send_and_read_json", lambda *a, **kw: {"decision": "passthrough", "reason": "oops"})
+    monkeypatch.setattr(hooks_mod, "_emit_pretool_decision", lambda dec, rsn="": emitted.append((dec, rsn)))
+    rc = hooks_mod.handle_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "echo hi"}}, sock_path=tmp_path / "s.sock")
+    assert rc == 0 and len(emitted) == 1 and emitted[0][0] == "deny"
+
+    # 2. Daemon: Tier 0 -> explicit "allow", offline Tier 2 w/ Remote Control -> "ask" + ntfy,
+    #    offline Tier 2 w/o Remote Control -> "deny", PermissionRequest after allow -> tripwire audit!
+    async def run() -> None:
+        wt = tmp_path / "repo"
+        wt.mkdir()
+        (wt / "a.py").write_text("x = 1\n", encoding="utf-8")
+        cfg = HostConfig(home_dir=tmp_path / "cw-home", runtime_dir=tmp_path / "cw-run", require_claude_parent=False)
+        sent_ntfy: list[str] = []
+        notifier = NtfyNotifier(
+            cfg.notify_config_path,
+            cooldown_seconds=0.0,
+            sender=lambda _c, k: (sent_ntfy.append(k), SendResult(ok=True, http_status=200, ms=1))[1],
+        )
+        cfg.ensure_dirs()
+        cfg.notify_config_path.write_text(json.dumps({"enabled": True, "server": "https://ntfy.sh", "topic": "cw_test_topic_1234567890"}), encoding="utf-8")
+        os.chmod(cfg.notify_config_path, 0o600)
+        daemon = BridgeDaemon(cfg, notifier=notifier)
+        try:
+            sess_rc = RegisteredSession(
+                session_id="cw-rc",
+                mode="code",
+                worktree_root=wt,
+                writer=None,  # type: ignore[arg-type]
+                bg_agent_id="cw-rc",
+                remote_url="https://claude.ai/code/session_01TestRemote123",
+            )
+            sess_no_rc = RegisteredSession(
+                session_id="cw-norc",
+                mode="code",
+                worktree_root=wt,
+                writer=None,  # type: ignore[arg-type]
+                bg_agent_id="cw-norc",
+            )
+            daemon.sessions["cw-rc"] = sess_rc
+            daemon.sessions["cw-norc"] = sess_no_rc
+
+            # Tier 0 returns explicit "allow"
+            res_t0 = await daemon._handle_hook_pre_tool_poll(
+                {"session_id": "cw-rc", "tool_use_id": "tu-1", "tool_name": "Read", "tool_input": {"file_path": str(wt / "a.py")}, "cwd": str(wt), "is_managed_pty": True},
+                None,
+            )
+            assert res_t0 == {"decision": "allow", "reason": "safe_in_tree_read"}
+
+            # PermissionRequest firing right after auto-allow triggers native_prompt_after_allow tripwire!
+            daemon._record_hook_permission(
+                {"session_id": "cw-rc", "tool_use_id": "tu-1", "tool_name": "Read", "tool_input": {"file_path": str(wt / "a.py")}, "cwd": str(wt), "is_managed_pty": True},
+                None,
+            )
+            audit_lines = [json.loads(ln) for ln in cfg.audit_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert any(e["event"] == "native_prompt_after_allow" and e["tool_use_id"] == "tu-1" for e in audit_lines)
+
+            # Offline Tier 2 with active Remote Control URL -> "ask" + ntfy approval ping (fast-forward sleep)
+            orig_sleep = asyncio.sleep
+            monkeypatch.setattr(asyncio, "sleep", lambda _s: orig_sleep(0))
+            orig_mono = __import__("time").monotonic
+            ticks = iter([0.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0])
+            monkeypatch.setattr("claude_watch.daemon.time.monotonic", lambda: next(ticks, orig_mono()))
+            res_rc = await daemon._handle_hook_pre_tool_poll(
+                {"session_id": "cw-rc", "tool_use_id": "tu-2", "tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(wt), "is_managed_pty": True},
+                None,
+            )
+            assert res_rc == {"decision": "ask", "reason": "watch_offline_remote_control"}
+
+            ticks2 = iter([0.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0])
+            monkeypatch.setattr("claude_watch.daemon.time.monotonic", lambda: next(ticks2, orig_mono()))
+            res_norc = await daemon._handle_hook_pre_tool_poll(
+                {"session_id": "cw-norc", "tool_use_id": "tu-3", "tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(wt), "is_managed_pty": True},
+                None,
+            )
+            assert res_norc == {"decision": "deny", "reason": "watch_offline_managed_pty"}
+            await asyncio.sleep(0.05)
+            assert "approval" in sent_ntfy
+        finally:
+            await daemon.stop()
+
+    asyncio.run(run())

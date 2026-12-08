@@ -1118,24 +1118,60 @@ def _ensure_chat_dir_claude_md(chat_dir: Path) -> None:
         )
 
 
-def build_watch_code_permissions(cw_home: Path, cw_run: Path) -> dict[str, Any]:
-    """Canonical Watch Code permission rules (keeps policy.py & Claude CLI settings in strict parity)."""
-    # Claude Code permission syntax requires `//` prefix for absolute filesystem paths!
+def build_watch_code_permissions(
+    cw_home: Path,
+    cw_run: Path,
+    *,
+    include_ask: bool = True,
+) -> dict[str, Any]:
+    """Canonical Watch Code permission rules (keeps policy.py & Claude CLI settings in strict parity).
+
+    Managed PTYs pass `include_ask=False` so the fail-closed `PreToolUse` hook is the sole
+    authoritative gatekeeper (avoiding native `ask` overriding `PreToolUse` `allow` while keeping
+    the hard native `deny` floor for secrets and execution vectors). Interactive PC terminals
+    (`cw` / `launch_code.sh`) keep `include_ask=True` because `at_desk` bypasses `PreToolUse`.
+    """
+    # Claude Code permission syntax requires `//` prefix for absolute filesystem paths (and `//**/` for out-of-cwd globs)!
     cw_home_str = f"/{cw_home}" if str(cw_home).startswith("/") else str(cw_home)
     cw_run_str = f"/{cw_run}" if str(cw_run).startswith("/") else str(cw_run)
-    deny_read_globs = [
+
+    def _with_abs_twins(globs: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for g in globs:
+            for item in ((g, f"//{g}") if g.startswith("**/") else (g,)):
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        return out
+
+    deny_read_globs = _with_abs_twins([
         "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.jks", "**/*.keystore",
         "**/*id_rsa*", "**/*id_ed25519*", "**/*id_ecdsa*",
-        "~/.ssh/**", "~/.aws/**", "~/.gnupg/**",
+        "**/.netrc", "**/.git-credentials", "**/.npmrc", "**/.pypirc",
+        "~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.azure/**", "~/.kube/**",
+        "~/.netrc", "~/.git-credentials", "~/.npmrc", "~/.pypirc",
+        "~/.claude/.credentials.json", "~/.claude.json",
+        "~/.config/gh/**", "~/.config/gcloud/**", "~/.docker/config.json",
+        "//mnt/*/Users/*/AppData/**",
         "~/.claude-watch/**", "~/.claude-watch-run/**",
         f"{cw_home_str}/**", f"{cw_run_str}/**",
-    ]
-    deny_write_globs = [
-        "**/.env", "**/.env.*", "**/.claude/**", "**/.git/**",
+    ])
+    deny_write_globs = _with_abs_twins([
+        "**/.env", "**/.env.*", "**/.mcp.json", "**/.git/**",
         "**/.husky/**", "**/.github/workflows/**",
+        "**/.claude/settings*.json", "**/.claude/hooks/**", "**/.claude/commands/**",
+        "**/.claude/agents/**", "**/.claude/skills/**", "**/.claude/plugins/**",
+        "**/.claude/.credentials.json",
+        "~/.claude/settings*.json", "~/.claude/hooks/**", "~/.claude/commands/**",
+        "~/.claude/agents/**", "~/.claude/skills/**", "~/.claude/plugins/**",
+        "~/.claude/.credentials.json", "~/.claude.json",
+        "~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.azure/**", "~/.kube/**",
+        "~/.config/gh/**", "~/.config/gcloud/**", "~/.docker/**",
+        "//mnt/*/Users/*/AppData/**",
         "~/.claude-watch/**", "~/.claude-watch-run/**",
         f"{cw_home_str}/**", f"{cw_run_str}/**",
-    ]
+    ])
     deny_rules: list[str] = []
     for tool in ("Read", "Grep", "Glob"):
         for g in deny_read_globs:
@@ -1145,16 +1181,7 @@ def build_watch_code_permissions(cw_home: Path, cw_run: Path) -> dict[str, Any]:
             deny_rules.append(f"{tool}({g})")
     deny_rules.extend(["Bash(git push --force*)", "Bash(git push -f*)"])
 
-    ask_files = [
-        "**/package.json", "**/pyproject.toml", "**/Makefile", "**/Cargo.toml",
-        "**/build.rs", "**/conftest.py", "**/.github/**",
-    ]
-    ask_rules: list[str] = ["Bash(*)"]
-    for tool in ("Edit", "MultiEdit", "Write"):
-        for g in ask_files:
-            ask_rules.append(f"{tool}({g})")
-
-    return {
+    perms: dict[str, Any] = {
         "allow": [
             "mcp__watch-channel__reply",
             "WebSearch",
@@ -1169,9 +1196,19 @@ def build_watch_code_permissions(cw_home: Path, cw_run: Path) -> dict[str, Any]:
             "ListMcpResources",
             "CronList",
         ],
-        "ask": ask_rules,
         "deny": deny_rules,
     }
+    if include_ask:
+        ask_files = [
+            "**/package.json", "**/pyproject.toml", "**/Makefile", "**/Cargo.toml",
+            "**/build.rs", "**/conftest.py", "**/.github/**",
+        ]
+        ask_rules: list[str] = ["Bash(*)"]
+        for tool in ("Edit", "MultiEdit", "Write"):
+            for g in ask_files:
+                ask_rules.append(f"{tool}({g})")
+        perms["ask"] = ask_rules
+    return perms
 
 
 def _write_bg_configs(
@@ -1238,10 +1275,14 @@ def _write_bg_configs(
         }
     else:
         # Full PC Inheritance + Watch Guard: merges with ~/.claude/settings.json, plugins, MCPs,
-        # and project permissions while keeping Tier 1 wrist diff approval and never 1-tap Bash!
+        # and project permissions while keeping fail-closed PreToolUse as sole gatekeeper!
+        pre_cmd = (
+            f"{hook_cmd('pre_tool_use', 'CLAUDE_WATCH_PRETOOL_LONGPOLL=1 CLAUDE_WATCH_MANAGED_PTY=1')} "
+            "|| { echo 'Claude Watch PreToolUse failed; blocked.' >&2; exit 2; }"
+        )
         settings_cfg = {
             "remoteControlAtStartup": True,
-            "permissions": build_watch_code_permissions(cw_home, cw_run),
+            "permissions": build_watch_code_permissions(cw_home, cw_run, include_ask=False),
             "hooks": {
                 "PreToolUse": [
                     {
@@ -1249,8 +1290,20 @@ def _write_bg_configs(
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": hook_cmd("pre_tool_use", "CLAUDE_WATCH_PRETOOL_LONGPOLL=1 CLAUDE_WATCH_MANAGED_PTY=1"),
+                                "command": pre_cmd,
                                 "timeout": 560,
+                            }
+                        ],
+                    }
+                ],
+                "PermissionRequest": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": hook_cmd("permission_request", "CLAUDE_WATCH_MANAGED_PTY=1"),
+                                "timeout": 2,
                             }
                         ],
                     }

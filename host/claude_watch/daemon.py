@@ -374,6 +374,7 @@ class BridgeDaemon:
         self._managed_ptys: dict[str, ManagedPtySession] = {}
         self._auto_spawn_lock = asyncio.Lock()
         self._deleting_ids: set[str] = set()
+        self._recent_auto_allows: collections.deque[tuple[float, str, str, str]] = collections.deque(maxlen=64)
         self._cancelled_turns: collections.deque[str] = collections.deque(maxlen=32)
         self._pending_notify_acks: dict[str, tuple[frozenset[Any], asyncio.Future[bool]]] = {}
         self._policy_cache_key: tuple[int, int, int] | None = None
@@ -407,7 +408,33 @@ class BridgeDaemon:
         if discovered:
             sess.remote_url = discovered
             return discovered
+        managed = self._managed_ptys.get(sess.session_id)
+        if managed is not None and managed.last_output:
+            m = re.search(r"https://claude\.ai/code/session_[A-Za-z0-9_-]{8,128}", managed.last_output)
+            if m and _is_valid_remote_url(m.group(0)):
+                sess.remote_url = m.group(0)
+                return sess.remote_url
         return "https://claude.ai/code"
+
+    def _has_active_remote_control(self, sess: RegisteredSession) -> bool:
+        url = self._resolve_remote_url(sess)
+        return "/session_" in url
+
+    def _record_auto_allow(self, sid: str, request_id: str, tool_name: str) -> None:
+        self._recent_auto_allows.append((time.monotonic(), sid, request_id, tool_name))
+
+    def _was_recently_auto_allowed(self, sid: str, tool_use_id: str, tool_name: str, window_s: float = 10.0) -> bool:
+        cutoff = time.monotonic() - window_s
+        for ts, a_sid, a_tuid, a_tool in reversed(self._recent_auto_allows):
+            if ts < cutoff:
+                break
+            if a_sid != sid:
+                continue
+            if tool_use_id and a_tuid == tool_use_id:
+                return True
+            if not tool_use_id and a_tool == tool_name:
+                return True
+        return False
 
     # --- Host-Signed Outbound Messaging (Persisted host_seq + Exact Canonical Wire Bytes) ---
 
@@ -1204,6 +1231,54 @@ class BridgeDaemon:
         )
         self.hook_notify.set()
 
+        # Observe-only tripwire: detect any unexpected native prompt after an auto-allow and alert Watch/ntfy
+        # when a managed PTY waits on a native Remote Control prompt (prevents silent 48-minute stalls!).
+        sess = self._match_session_for_hook(
+            peer_claude_pid,
+            str(msg.get("session_id", "")),
+            str(msg.get("cwd", "")),
+        )
+        if sess is None:
+            return
+        tuid = sanitize_display_text(str(msg.get("tool_use_id", "")), max_len=64).strip()
+        is_managed_pty = bool(msg.get("is_managed_pty")) or (sess.session_id in self._managed_ptys)
+        at_desk = self._is_at_desk_for_notifications()
+        if self._was_recently_auto_allowed(sess.session_id, tuid, tool_name):
+            self.audit.log(
+                "native_prompt_after_allow",
+                {
+                    "session_id": sess.session_id,
+                    "tool_use_id": tuid,
+                    "tool_name": sanitize_display_text(tool_name, max_len=64),
+                    "managed_pty": is_managed_pty,
+                },
+            )
+            if self.ws_clients:
+                self._spawn(
+                    self.broadcast_to_watch(
+                        "session_status",
+                        {
+                            "session_id": sess.session_id,
+                            "mode": sess.mode,
+                            "state": "notification",
+                            "summary": f"{sanitize_display_text(tool_name, max_len=32)} waiting on Phone",
+                        },
+                    )
+                )
+            elif not at_desk:
+                self.notifier.submit("approval")
+        elif is_managed_pty and sess.session_id not in self.pending_slots:
+            self.audit.log(
+                "native_prompt_waiting_remote",
+                {
+                    "session_id": sess.session_id,
+                    "tool_use_id": tuid,
+                    "tool_name": sanitize_display_text(tool_name, max_len=64),
+                },
+            )
+            if not self.ws_clients and not at_desk:
+                self.notifier.submit("approval")
+
     def _pop_matching_hooks(
         self,
         sess: RegisteredSession,
@@ -1509,12 +1584,14 @@ class BridgeDaemon:
             max_relpath_chars=self.config.max_watch_relpath_chars,
         )
 
-        # Tier 0 (safe in-worktree Read/Glob/Grep/LS, WebSearch, ToolSearch, internal reply): whisper & pass through!
+        # Tier 0 (safe in-worktree & Claude runtime Read/Glob/Grep/LS, WebSearch, ToolSearch, internal reply):
+        # return explicit "allow" so out-of-cwd runtime reads (~/.claude/skills/**, memory) never trigger native prompts!
         if decision.tier == Tier.TIER_0:
             if self.config.tts_mode == "watch" and self.ws_clients and tool_name in ("Read", "Grep", "Glob"):
                 whisper = f"Reading {os.path.basename(decision.relative_path or 'files')}." if tool_name == "Read" else "Searching code."
                 self._spawn(self._emit_spoken_text(sess.session_id, sess.mode, whisper, is_whisper=True))
-            return {"decision": "passthrough", "reason": "tier_0"}
+            self._record_auto_allow(sess.session_id, request_id, tool_name)
+            return {"decision": "allow", "reason": decision.reason}
 
         # Optional local ~/.claude-watch/policy.json safe auto-allow (trusted MCP tools + scoped .md/.txt notes)
         overrides = self._get_local_policy_overrides()
@@ -1539,11 +1616,13 @@ class BridgeDaemon:
                         "managed_pty": is_managed_pty,
                     },
                 )
+                self._record_auto_allow(sess.session_id, request_id, tool_name)
                 return {"decision": "allow", "reason": f"Auto-allowed by local policy ({auto_reason})"}
 
         # If no Watch is connected right now:
         # - Terminal sessions pass straight through to the user's terminal / Remote Control.
-        # - Hidden managed PTYs wait briefly (8s) for Watch reconnect, then fail CLOSED ("deny") so Claude never hangs!
+        # - Hidden managed PTYs wait briefly (8s) for Watch reconnect; if Remote Control is active for Tier 2,
+        #   escalate via "ask" + ntfy wake ping instead of killing the turn, else fail CLOSED ("deny").
         if not self.ws_clients:
             if not is_managed_pty:
                 return {"decision": "passthrough", "reason": "watch_offline"}
@@ -1551,6 +1630,14 @@ class BridgeDaemon:
             while not self.ws_clients and time.monotonic() < wait_end:
                 await asyncio.sleep(0.25)
             if not self.ws_clients:
+                if decision.tier == Tier.TIER_2 and self._has_active_remote_control(sess):
+                    self.audit.log(
+                        "pretool_offline_escalated_remote_control",
+                        {"session_id": sess.session_id, "request_id": request_id, "tool_name": tool_name},
+                    )
+                    if not self._is_at_desk_for_notifications():
+                        self.notifier.submit("approval")
+                    return {"decision": "ask", "reason": "watch_offline_remote_control"}
                 return {"decision": "deny", "reason": "watch_offline_managed_pty"}
 
         sid = sess.session_id

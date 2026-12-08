@@ -290,10 +290,11 @@ By default (when `~/.claude-watch/policy.json` is absent), Claude Watch runs in 
     "auto_allow_worktrees": ["/path/to/your/notes-repo"]
   }
   ```
-- **Personal `allow_unless_dangerous` mode (opt-in):** Auto-allows routine MCP tools, routine Bash (`pytest`, `python3`, `git status`/`diff`, `ls`, `mkdir`, etc.), and in-worktree edits while still excluding highly dangerous commands (`rm`, `sudo`, `chmod -R`/`777`, `git push`/`reset --hard`/`clean -f`, `curl|bash`, HTTP uploads, `ssh`/`scp`, destructive cloud/DB ops, `env`/`printenv`, system redirects, destructive/auth MCP actions, `CLAUDE.md`/`AGENTS.md`, dotfiles, and secret paths):
+- **Personal `allow_unless_dangerous` mode (opt-in):** Auto-allows routine MCP tools, routine Bash (`pytest`, `python3`, `git status`/`diff`, `ls`, `mkdir`, etc.), non-secret reads, in-worktree edits, and optional extra `auto_allow_write_roots` directories while still excluding highly dangerous commands (`rm`, `sudo`, `chmod -R`/`777`, `git push`/`reset --hard`/`clean -f`, `curl|bash`, HTTP uploads, `ssh`/`scp`, destructive cloud/DB ops, `env`/`printenv`, system redirects, destructive/auth MCP actions, `CLAUDE.md`/`AGENTS.md`, build files like `package.json`/`Makefile`, dotfiles, symlinks, and secret paths):
   ```json
   {
     "mode": "allow_unless_dangerous",
+    "auto_allow_write_roots": ["/path/to/your/notes-tree"],
     "deny_mcp_tools": ["mcp__plaud__login", "mcp__plaud__logout"]
   }
   ```
